@@ -1,0 +1,145 @@
+namespace todo.app
+
+@derive(Eq, std.Json)
+pub struct TokenCreated {
+    pub name: str
+    pub actor_id: str
+    pub token: str
+}
+
+@derive(Eq, std.Json)
+pub struct RevokeResult {
+    pub revoked: bool
+    pub name: str
+}
+
+@derive(Eq, std.Json)
+pub struct TokenDryRun {
+    pub dry_run: bool
+    pub action: str
+    pub name: str
+    pub actor_kind: str
+}
+
+@derive(Eq, std.Json)
+pub struct DoctorReport {
+    pub ok: bool
+    pub db_ok: bool
+    pub db_path: str
+    pub token_count: u64
+    pub version: str
+}
+
+pub fn cmd_token(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo token create|ls|revoke ...", "")) }
+    let sub = ctx.p.pos[1]
+    if sub == "create" && ctx.p.has("--dry-run") {
+        let name = if ctx.p.pos.len() >= 3 { ctx.p.pos[2].clone() } else { "" }
+        let actor = ctx.p.value("--actor") ?? "agent"
+        let plan = TokenDryRun { dry_run: true, action: "token_create", name, actor_kind: if actor == "human" { "human".clone() } else { "agent".clone() } }
+        write_stdout("${std.json.encode(plan)}\n")
+        return 0
+    }
+    let state = todo.store.open_db(ctx.db_path) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "cannot open database", ""))
+    defer todo.store.release_db_state(move state)
+    let now_text = todo.store.now_iso()
+    let count = try {
+        todo.store.count_tokens_guarded(state)?
+    } catch {
+        todo.core.StoreError { message } => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, message.clone(), ""))
+    }
+    let allowed = ctx.tty || count == 0
+    if !allowed && ctx.token is .Some(tok) {
+        let lookup: Option<todo.store.TokenRow> = try {
+            todo.store.lookup_token_guarded(state, tok.expose().to_owned(), now_text.clone())?
+        } catch {
+            todo.core.StoreError { .. } => Option.None
+        }
+        match lookup {
+            .Some(row) => if row.actor_kind == "human" && (row.caps_mask & todo.core.CAP_ADMIN) == todo.core.CAP_ADMIN { allowed = true }
+            .None => {}
+        }
+    }
+    if !allowed {
+        return print_resp(ctx, todo.transport.rpc_err(0, .AuthFailed, "token administration requires local TTY or a human token", "Run from an interactive terminal"))
+    }
+    if sub == "ls" {
+        let tokens = try {
+            todo.store.list_tokens_guarded(state)?
+        } catch {
+            todo.core.StoreError { message } => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, message.clone(), ""))
+        }
+        return print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(tokens)))
+    }
+    if sub == "revoke" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo token revoke <name>", "")) }
+        let name = ctx.p.pos[2].clone()
+        let revoked = try {
+            todo.store.revoke_token_guarded(state, name.clone(), now_text)?
+        } catch {
+            todo.core.StoreError { message } => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, message.clone(), ""))
+        }
+        if !revoked {
+            return print_resp(ctx, todo.transport.rpc_err(0, .NotFound, "token '${name}' not found or already revoked", ""))
+        }
+        let res = RevokeResult { revoked: true, name }
+        return print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(res)))
+    }
+    if sub == "create" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo token create <name> [--actor human|agent] [--boards *|a,b] [--caps read,write,...] [--max-writes-per-min N]", "")) }
+        let name = ctx.p.pos[2].clone()
+        let actor = ctx.p.value("--actor") ?? "agent"
+        let actor_kind = if actor == "human" { "human" } else { "agent" }
+        let actor_id = if actor_kind == "human" { "human:marvin".clone() } else { "agent:${name}" }
+        let boards_json = boards_json_string(ctx.p.value("--boards") ?? "*")
+        let caps = parse_caps(ctx.p.value("--caps") ?? "read,write")
+        let max_warm = if actor_kind == "human" { 0 } else { 60 }
+        let max_writes = match ctx.p.value("--max-writes-per-min") {
+            .Some(v) => parse_u64_opt(v) ?? max_warm
+            .None => max_warm
+        }
+        let rb = try {
+            std.sys.Random.bytes(32)?
+        } catch {
+            _ => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "random source failed", ""))
+        }
+        let raw_token = "todo_tok_${todo.store.hex_of(rb)}"
+        let created = try {
+            todo.store.create_token(state, name.clone(), raw_token.clone(), actor_kind, actor_id.clone(), boards_json, caps, max_writes)?
+            true
+        } catch {
+            todo.core.StoreError { message } => {
+                std.sys.Stdio.eprintln("error: ${message} (token name must be unique)");
+                false
+            }
+        }
+        if !created {
+            return 1
+        }
+        let out = TokenCreated { name, actor_id, token: raw_token.clone() }
+        if ctx.p.has("--json") {
+            write_stdout("${std.json.encode(out)}\n")
+        } else {
+            write_stdout("created token '${out.name}' for ${out.actor_id}\n${raw_token}\n")
+        }
+        return 0
+    }
+    print_resp(ctx, todo.transport.rpc_err(0, .Validation, "unknown token subcommand '${sub}'", ""))
+}
+
+pub fn cmd_doctor(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let state = todo.store.open_db(ctx.db_path) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "cannot open database '${ctx.db_path}'", ""))
+    defer todo.store.release_db_state(move state)
+    let tokens = try {
+        todo.store.count_tokens_guarded(state)?
+    } catch {
+        todo.core.StoreError { message } => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, message.clone(), ""))
+    }
+    let report = DoctorReport { ok: true, db_ok: true, db_path: ctx.db_path.clone(), token_count: tokens, version: "0.1.0".clone() }
+    if ctx.p.has("--json") {
+        write_stdout("${std.json.encode(report)}\n")
+    } else {
+        write_stdout("ok: database ${ctx.db_path} is writable (${tokens} tokens)\n")
+    }
+    0
+}

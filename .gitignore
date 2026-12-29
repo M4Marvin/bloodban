@@ -1,0 +1,16 @@
+# Build & runtime outputs
+/target/
+/bin/
+/web/dist/
+/.tmp/
+/.fleet/
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/

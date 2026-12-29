@@ -1,0 +1,402 @@
+namespace todo.store
+
+pub const CARD_COLS: str = "c.id, c.board_id, c.column_id, c.external_key, c.title, c.body_md, c.steps_json, c.tags_json, c.meta_json, c.starred, c.due_at, c.rank, c.version, c.assignee_kind, c.needs_human, c.human_prompt_json, c.claim_actor, c.claim_run_id, c.claim_expires_at, c.created_by, c.updated_by, c.created_at, c.updated_at, c.closed_at, c.deleted_at"
+
+pub const BOARD_COLS: str = "id, slug, title, policy, wip_limit, human_only_cols_json, position, archived, created_at"
+pub const COLUMN_COLS: str = "id, board_id, slug, title, kind, is_default, position"
+
+pub fn decode_steps(s: str) -> Vec<todo.core.Step> fails { todo.core.StoreError } {
+    if s.trim().is_empty() { return [] }
+    try {
+        std.json.decode<Vec<todo.core.Step>>(s)?
+    } catch {
+        e => fail todo.core.StoreError { message: "corrupt steps_json: ${e.format()}" }
+    }
+}
+
+pub fn decode_tags(s: str) -> Vec<todo.core.Tag> fails { todo.core.StoreError } {
+    if s.trim().is_empty() { return [] }
+    try {
+        std.json.decode<Vec<todo.core.Tag>>(s)?
+    } catch {
+        e => fail todo.core.StoreError { message: "corrupt tags_json: ${e.format()}" }
+    }
+}
+
+pub fn decode_str_vec(s: str) -> Vec<str> fails { todo.core.StoreError } {
+    if s.trim().is_empty() { return [] }
+    try {
+        std.json.decode<Vec<str>>(s)?
+    } catch {
+        e => fail todo.core.StoreError { message: "corrupt json array: ${e.format()}" }
+    }
+}
+
+pub fn decode_prompt(s: str) -> Option<todo.core.HandoffPrompt> fails { todo.core.StoreError } {
+    if s.trim().is_empty() { return .None }
+    try {
+        .Some(std.json.decode<todo.core.HandoffPrompt>(s)?)
+    } catch {
+        e => fail todo.core.StoreError { message: "corrupt human_prompt_json: ${e.format()}" }
+    }
+}
+
+pub fn encode_steps(v: Vec<todo.core.Step>) -> str {
+    std.json.encode(v)
+}
+
+pub fn encode_tags(v: Vec<todo.core.Tag>) -> str {
+    std.json.encode(v)
+}
+
+pub fn encode_str_vec(v: Vec<str>) -> str {
+    std.json.encode(v)
+}
+
+pub fn encode_prompt(p: Option<todo.core.HandoffPrompt>) -> str {
+    match p {
+        .Some(v) => std.json.encode(v)
+        .None => ""
+    }
+}
+
+pub fn board_from_row(row: view bsqlite.OutRow) -> todo.core.Board fails { todo.core.StoreError } {
+    let human_only_cols = decode_str_vec(sval(row, 5))?
+    todo.core.Board {
+        id: ival(row, 0).to_u64()
+        slug: sval(row, 1)
+        title: sval(row, 2)
+        policy: todo.core.parse_board_policy(sval(row, 3))
+        wip_limit: opt_u64(row, 4)
+        human_only_cols
+        position: fval(row, 6)
+        archived: bval(row, 7)
+        created_at: sval(row, 8)
+    }
+}
+
+pub fn column_from_row(row: view bsqlite.OutRow) -> todo.core.Column {
+    todo.core.Column {
+        id: ival(row, 0).to_u64()
+        board_id: ival(row, 1).to_u64()
+        slug: sval(row, 2)
+        title: sval(row, 3)
+        kind: todo.core.parse_column_kind(sval(row, 4))
+        is_default: bval(row, 5)
+        position: fval(row, 6)
+    }
+}
+
+pub fn card_from_row(row: view bsqlite.OutRow) -> todo.core.Card fails { todo.core.StoreError } {
+    let steps = decode_steps(sval(row, 6))?
+    let tags = decode_tags(sval(row, 7))?
+    let human_prompt = decode_prompt(sval(row, 15))?
+    todo.core.Card {
+        id: ival(row, 0).to_u64()
+        board_id: ival(row, 1).to_u64()
+        column_id: ival(row, 2).to_u64()
+        external_key: opt_str(row, 3)
+        title: sval(row, 4)
+        body_md: sval(row, 5)
+        steps
+        tags
+        meta_json: sval(row, 8)
+        starred: bval(row, 9)
+        due_at: opt_str(row, 10)
+        rank: fval(row, 11)
+        version: ival(row, 12).to_u64()
+        assignee_kind: todo.core.parse_assignee(sval(row, 13))
+        needs_human: bval(row, 14)
+        human_prompt
+        claim_actor: opt_str(row, 16)
+        claim_run_id: opt_str(row, 17)
+        claim_expires_at: opt_i64(row, 18)
+        created_by: sval(row, 19)
+        updated_by: sval(row, 20)
+        created_at: sval(row, 21)
+        updated_at: sval(row, 22)
+        closed_at: opt_str(row, 23)
+        deleted_at: opt_str(row, 24)
+    }
+}
+
+pub fn comment_from_row(row: view bsqlite.OutRow) -> todo.core.Comment {
+    todo.core.Comment {
+        id: ival(row, 0).to_u64()
+        card_id: ival(row, 1).to_u64()
+        actor: sval(row, 2)
+        kind: todo.core.parse_comment_kind(sval(row, 3))
+        body_md: sval(row, 4)
+        created_at: sval(row, 5)
+    }
+}
+
+pub fn event_from_row(row: view bsqlite.OutRow) -> todo.core.Event {
+    todo.core.Event {
+        id: ival(row, 0).to_u64()
+        board_id: ival(row, 1).to_u64()
+        board_slug: sval(row, 17)
+        card_id: opt_u64(row, 2)
+        external_key: opt_str(row, 3)
+        kind: sval(row, 4)
+        actor: sval(row, 5)
+        run_id: opt_str(row, 6)
+        reason: sval(row, 7)
+        idempotency_key: opt_str(row, 8)
+        from_col: opt_str(row, 9)
+        to_col: opt_str(row, 10)
+        to_kind: opt_str(row, 11)
+        before_version: opt_u64(row, 12)
+        after_version: opt_u64(row, 13)
+        before_json: opt_str(row, 14)
+        after_json: opt_str(row, 15)
+        created_at: sval(row, 16)
+    }
+}
+
+pub fn find_board(mut db: bsqlite.Database, slug: str) -> Option<todo.core.Board> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${BOARD_COLS} FROM boards WHERE slug = ?", [p_text(slug)])?
+    let row = rs.get(0) ?? return Option.None
+    let b = board_from_row(row)?
+    .Some(b)
+}
+
+pub fn find_board_by_id(mut db: bsqlite.Database, id: u64) -> Option<todo.core.Board> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${BOARD_COLS} FROM boards WHERE id = ?", [p_u64(id)])?
+    let row = rs.get(0) ?? return Option.None
+    let b = board_from_row(row)?
+    .Some(b)
+}
+
+pub fn board_columns(mut db: bsqlite.Database, board_id: u64) -> Vec<todo.core.Column> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${COLUMN_COLS} FROM columns WHERE board_id = ? ORDER BY position ASC, id ASC", [p_u64(board_id)])?
+    let out: Vec<todo.core.Column> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(column_from_row(row))
+        }
+    }
+    out
+}
+
+pub fn find_column(mut db: bsqlite.Database, board_id: u64, slug: str) -> Option<todo.core.Column> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${COLUMN_COLS} FROM columns WHERE board_id = ? AND slug = ?", [p_u64(board_id), p_text(slug)])?
+    let row = rs.get(0) ?? return Option.None
+    .Some(column_from_row(row))
+}
+
+pub fn find_column_by_id(mut db: bsqlite.Database, id: u64) -> Option<todo.core.Column> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${COLUMN_COLS} FROM columns WHERE id = ?", [p_u64(id)])?
+    let row = rs.get(0) ?? return Option.None
+    .Some(column_from_row(row))
+}
+
+pub fn default_column(mut db: bsqlite.Database, board_id: u64) -> Option<todo.core.Column> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${COLUMN_COLS} FROM columns WHERE board_id = ? ORDER BY is_default DESC, position ASC, id ASC LIMIT 1", [p_u64(board_id)])?
+    let row = rs.get(0) ?? return Option.None
+    .Some(column_from_row(row))
+}
+
+pub fn find_card_row(mut db: bsqlite.Database, id: u64) -> Option<todo.core.Card> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${CARD_COLS} FROM cards c WHERE c.id = ? AND c.deleted_at IS NULL", [p_u64(id)])?
+    let row = rs.get(0) ?? return Option.None
+    let c = card_from_row(row)?
+    .Some(c)
+}
+
+pub fn find_card_row_any(mut db: bsqlite.Database, id: u64) -> Option<todo.core.Card> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${CARD_COLS} FROM cards c WHERE c.id = ?", [p_u64(id)])?
+    let row = rs.get(0) ?? return Option.None
+    let c = card_from_row(row)?
+    .Some(c)
+}
+
+pub fn card_comments(mut db: bsqlite.Database, id: u64) -> Vec<todo.core.Comment> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT id, card_id, actor, kind, body_md, created_at FROM comments WHERE card_id = ? ORDER BY id ASC", [p_u64(id)])?
+    let out: Vec<todo.core.Comment> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) { out.push(comment_from_row(row)) }
+    }
+    out
+}
+
+pub fn card_deps_blocked_by(mut db: bsqlite.Database, id: u64) -> Vec<u64> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT blocked_by_id FROM card_deps WHERE card_id = ? ORDER BY blocked_by_id", [p_u64(id)])?
+    let out: Vec<u64> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) { out.push(ival(row, 0).to_u64()) }
+    }
+    out
+}
+
+pub fn card_deps_blocks(mut db: bsqlite.Database, id: u64) -> Vec<u64> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT card_id FROM card_deps WHERE blocked_by_id = ? ORDER BY card_id", [p_u64(id)])?
+    let out: Vec<u64> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) { out.push(ival(row, 0).to_u64()) }
+    }
+    out
+}
+
+pub fn load_card_detail(mut db: bsqlite.Database, id: u64) -> todo.core.CardDetail needs { std.sys.Fs } fails { todo.core.NotFound, todo.core.StoreError } {
+    let found = find_card_row(mut db, id)?
+    let card = match found {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let col_id = card.column_id + 0
+    let col_found = find_column_by_id(mut db, col_id)?
+    let col = match col_found {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "column not found" }
+    }
+    let board_found = find_board_by_id(mut db, card.board_id)?
+    let board = match board_found {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board not found" }
+    }
+    todo.core.CardDetail {
+        card: card.clone()
+        board_slug: board.slug
+        column_slug: col.slug
+        column_kind: col.kind
+        comments: card_comments(mut db, id)?
+        blocked_by: card_deps_blocked_by(mut db, id)?
+        blocks: card_deps_blocks(mut db, id)?
+    }
+}
+
+pub struct NewEvent {
+    pub board_id: u64
+    pub card_id: Option<u64>
+    pub external_key: Option<str>
+    pub kind: str
+    pub actor: str
+    pub run_id: Option<str>
+    pub reason: str
+    pub idempotency_key: Option<str>
+    pub from_col: Option<str>
+    pub to_col: Option<str>
+    pub to_kind: Option<str>
+    pub before_version: Option<u64>
+    pub after_version: Option<u64>
+    pub before_json: Option<str>
+    pub after_json: Option<str>
+    pub created_at: str
+}
+
+pub fn log_event(mut db: bsqlite.Database, ev: NewEvent) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let _ = x(
+        mut db,
+        "INSERT INTO events(board_id, card_id, external_key, kind, actor, run_id, reason, idempotency_key,
+          from_col, to_col, to_kind, before_version, after_version, before_json, after_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            p_u64(ev.board_id),
+            p_opt_u64(ev.card_id),
+            p_opt_text(ev.external_key),
+            p_text(ev.kind),
+            p_text(ev.actor),
+            p_opt_text(ev.run_id),
+            p_text(ev.reason),
+            p_opt_text(ev.idempotency_key),
+            p_opt_text(ev.from_col),
+            p_opt_text(ev.to_col),
+            p_opt_text(ev.to_kind),
+            p_opt_u64(ev.before_version),
+            p_opt_u64(ev.after_version),
+            p_opt_text(ev.before_json),
+            p_opt_text(ev.after_json),
+            p_text(ev.created_at),
+        ],
+    )?
+}
+
+pub fn idempotent_event(
+    mut db: bsqlite.Database,
+    actor: str,
+    key: Option<str>,
+) -> Option<todo.core.Event> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    match key {
+        .None => Option.None
+        .Some(k) => {
+            let rs = q(
+                mut db,
+                "SELECT e.id, e.board_id, e.card_id, e.external_key, e.kind, e.actor, e.run_id, e.reason,
+                        e.idempotency_key, e.from_col, e.to_col, e.to_kind, e.before_version, e.after_version,
+                        e.before_json, e.after_json, e.created_at, b.slug
+                 FROM events e JOIN boards b ON b.id = e.board_id
+                 WHERE e.actor = ? AND e.idempotency_key = ? LIMIT 1",
+                [p_text(actor), p_text(k)],
+            )?
+            let row = rs.get(0) ?? return Option.None
+            .Some(event_from_row(row))
+        }
+    }
+}
+
+pub fn delete_card_row(mut db: bsqlite.Database, id: u64, purge: bool, now_iso: str) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    if purge {
+        let _ = x(mut db, "DELETE FROM cards WHERE id = ?", [p_u64(id)])?
+    } else {
+        let _ = x(mut db, "UPDATE cards SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?",
+            [p_text(now_iso.clone()), p_text(now_iso), p_u64(id)])?
+    }
+}
+
+pub fn update_card_full(mut db: bsqlite.Database, c: todo.core.Card) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let _ = x(
+        mut db,
+        "UPDATE cards SET column_id = ?, external_key = ?, title = ?, body_md = ?, steps_json = ?, tags_json = ?,
+         meta_json = ?, starred = ?, due_at = ?, rank = ?, version = ?, assignee_kind = ?, needs_human = ?,
+         human_prompt_json = ?, claim_actor = ?, claim_run_id = ?, claim_expires_at = ?, updated_by = ?,
+         updated_at = ?, closed_at = ?, deleted_at = ? WHERE id = ?",
+        [
+            p_u64(c.column_id),
+            p_opt_text(c.external_key),
+            p_text(c.title),
+            p_text(c.body_md),
+            p_text(encode_steps(c.steps)),
+            p_text(encode_tags(c.tags)),
+            p_text(c.meta_json),
+            p_bool(c.starred),
+            p_opt_text(c.due_at),
+            p_real(c.rank),
+            p_u64(c.version),
+            p_text(todo.core.assignee_slug(c.assignee_kind)),
+            p_bool(c.needs_human),
+            p_text(encode_prompt(c.human_prompt)),
+            p_opt_text(c.claim_actor),
+            p_opt_text(c.claim_run_id),
+            p_opt_int(c.claim_expires_at),
+            p_text(c.updated_by),
+            p_text(c.updated_at),
+            p_opt_text(c.closed_at),
+            p_opt_text(c.deleted_at),
+            p_u64(c.id),
+        ],
+    )?
+}
+
+pub fn begin_immediate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    x_script(mut db, "BEGIN IMMEDIATE")?
+}
+
+pub fn commit_immediate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    x_script(mut db, "COMMIT")?
+}
+
+pub fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    try {
+        let _ = db.exec("ROLLBACK")?
+    } catch {
+        _ => ()
+    }
+}
+
+pub fn board_allowed(scope: todo.core.ScopeBoards, slug: str) -> bool {
+    match scope {
+        .All => true
+        .Allow { boards } => boards.contains(slug)
+    }
+}

@@ -1,0 +1,172 @@
+namespace todo.app
+
+pub struct Ctx {
+    pub p: Parsed
+    pub token: Option<std.Redacted<str>>
+    pub api_url: Option<str>
+    pub db_path: str
+    pub tz: str
+    pub run_id: Option<str>
+    pub tty: bool
+}
+
+@derive(Eq, std.Json)
+pub struct DryRunPlan {
+    pub method: str
+    pub url: str
+    pub headers: str
+    pub body: str
+}
+
+pub fn op_is_mutating(op: todo.core.RpcOp) -> bool {
+    match op {
+        .Health | .WhoAmI | .ListBoards | .BoardCards { .. } | .GetCard { .. } | .HumanInbox { .. } | .EventsSince { .. } => false
+        _ => true
+    }
+}
+
+pub fn op_method(op: todo.core.RpcOp) -> str {
+    match op {
+        .Health | .WhoAmI | .ListBoards | .BoardCards { .. } | .GetCard { .. } | .HumanInbox { .. } | .EventsSince { .. } => "GET"
+        .EnsureBoard { .. } | .UpsertByKey { .. } => "PUT"
+        .PatchCard { .. } => "PATCH"
+        .DeleteCard { .. } => "DELETE"
+        _ => "POST"
+    }
+}
+
+pub fn call_local(db_path: str, env: todo.core.RpcEnvelope, tty: bool) -> todo.core.RpcResp needs { std.sys.Fs, std.sys.Clock } {
+    let state = todo.store.open_db(db_path) ?? return todo.transport.rpc_err(0, .Internal, "cannot open database '${db_path}'", "")
+    defer todo.store.release_db_state(move state)
+    provide { todo.store.Memory, todo.store.Sqlite(state), todo.store.PolicyGuard } {
+        todo.transport.dispatch_local(env, tty)
+    }
+}
+
+pub fn call_remote(base_url: str, env: todo.core.RpcEnvelope) -> todo.core.RpcResp needs { http.Client } {
+    todo.transport.call_rpc_http(base_url, env)
+}
+
+pub fn make_env(ctx: Ctx, op: todo.core.RpcOp) -> todo.core.RpcEnvelope {
+    todo.core.RpcEnvelope {
+        proto_ver: 1
+        req_id: 0
+        token: match ctx.token {
+            .Some(t) => Option.Some(t.expose().to_owned())
+            .None => Option.None
+        }
+        run_id: ctx.run_id.clone()
+        is_tty: false
+        as_human: false
+        op: op.clone()
+    }
+}
+
+pub fn exec(ctx: Ctx, op: todo.core.RpcOp) -> todo.core.RpcResp needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if ctx.p.has("--dry-run") && op_is_mutating(op) && !(op is .RollbackActor { .. }) {
+        let url = match ctx.api_url {
+            .Some(u) => "${u}/api/rpc"
+            .None => "local:${ctx.db_path}"
+        }
+        let auth_hdr = match ctx.token {
+            .Some(_) => "Authorization: Bearer <redacted>"
+            .None => "local interactive human"
+        }
+        let plan = DryRunPlan {
+            method: op_method(op).clone()
+            url
+            headers: auth_hdr.clone()
+            body: std.json.encode(op)
+        }
+        return todo.transport.rpc_ok(0, std.json.encode(plan))
+    }
+    let env = make_env(ctx, op)
+    match ctx.api_url {
+        .Some(url) => call_remote(url, env)
+        .None => call_local(ctx.db_path, env, ctx.tty)
+    }
+}
+
+pub fn write_stdout(s: str) -> () needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        _ => ()
+    }
+}
+
+pub fn print_resp(ctx: Ctx, resp: todo.core.RpcResp) -> u8 needs { std.sys.Stdio } {
+    let json = ctx.p.has("--json")
+    if resp.ok {
+        if !ctx.p.has("--quiet") {
+            if json {
+                write_stdout("${resp.payload_json}\n")
+            } else {
+                let pretty = try {
+                    std.json.format_pretty(resp.payload_json.clone())?
+                } catch {
+                    _ => resp.payload_json.clone()
+                }
+                write_stdout("${pretty}\n")
+            }
+        }
+        return 0
+    }
+    match resp.error {
+        .Some(env) => {
+            if json {
+                write_stdout("${std.json.encode(env.clone())}\n")
+            } else {
+                std.sys.Stdio.eprintln("error [${todo.core.error_code_slug(env.code)}]: ${env.message}")
+                if !env.hint.is_empty() {
+                    std.sys.Stdio.eprintln("hint: ${env.hint}")
+                }
+            }
+            todo.core.exit_code_for(env.code)
+        }
+        .None => {
+            if !json { std.sys.Stdio.eprintln("error: unknown failure") }
+            1
+        }
+    }
+}
+
+pub fn print_resp_outside_context(json: bool, quiet: bool, resp: todo.core.RpcResp) -> u8 needs { std.sys.Stdio } {
+    if resp.ok {
+        if !quiet {
+            if json { write_stdout("${resp.payload_json}\n") }
+            else {
+                let pretty = try { std.json.format_pretty(resp.payload_json.clone())? } catch { _ => resp.payload_json.clone() }
+                write_stdout("${pretty}\n")
+            }
+        }
+        return 0
+    }
+    match resp.error {
+        .Some(env) => {
+            if json { write_stdout("${std.json.encode(env.clone())}\n") }
+            else {
+                std.sys.Stdio.eprintln("error [${todo.core.error_code_slug(env.code)}]: ${env.message}")
+                if !env.hint.is_empty() { std.sys.Stdio.eprintln("hint: ${env.hint}") }
+            }
+            todo.core.exit_code_for(env.code)
+        }
+        .None => 1
+    }
+}
+
+pub fn decode_payload<T: std.Json>(resp: todo.core.RpcResp) -> Option<T> {
+    if !resp.ok { return .None }
+    try {
+        .Some(std.json.decode<T>(resp.payload_json)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn render_error(code: todo.core.ErrorCode, message: str, hint: str) -> u8 needs { std.sys.Stdio } {
+    let json = false
+    let env = todo.core.ErrorEnvelope { code, message: message.clone(), retryable: false, hint: hint.clone(), details_json: "{}" }
+    let _ = json
+    print_resp_outside_context(false, false, todo.core.RpcResp { proto_ver: 1, req_id: 0, ok: false, payload_json: "", error: .Some(env) })
+}

@@ -1,0 +1,191 @@
+namespace todo.store
+
+pub fn q(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { todo.core.StoreError } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail todo.core.StoreError { message: "sqlite query failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn x(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { todo.core.StoreError } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail todo.core.StoreError { message: "sqlite exec failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn x_script(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { todo.core.StoreError } {
+    try {
+        let _ = db.exec(sql)?
+    } catch {
+        e => fail todo.core.StoreError { message: "sqlite script failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn sval(row: view bsqlite.OutRow, i: u64) -> str {
+    match row.vals[i] {
+        .Text(b) => std.text.from_utf8_slice(b) ?? ""
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Null => ""
+        .Blob(b) => std.text.from_utf8_slice(b) ?? ""
+    }
+}
+
+pub fn ival(row: view bsqlite.OutRow, i: u64) -> i64 {
+    match row.vals[i] {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        _ => 0
+    }
+}
+
+pub fn bval(row: view bsqlite.OutRow, i: u64) -> bool {
+    ival(row, i) != 0
+}
+
+pub fn fval(row: view bsqlite.OutRow, i: u64) -> f64 {
+    match row.vals[i] {
+        .Real(f) => f
+        .Int(n) => n.to_f64()
+        _ => 0.0
+    }
+}
+
+pub fn opt_str(row: view bsqlite.OutRow, i: u64) -> Option<str> {
+    match row.vals[i] {
+        .Null => Option.None
+        _ => Option.Some(sval(row, i))
+    }
+}
+
+pub fn opt_i64(row: view bsqlite.OutRow, i: u64) -> Option<i64> {
+    match row.vals[i] {
+        .Null => Option.None
+        _ => Option.Some(ival(row, i))
+    }
+}
+
+pub fn now_unix() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    format_utc(now_unix())
+}
+
+pub fn format_utc(unix_secs: i64) -> str {
+    let days = todo.core.floor_div(unix_secs, 86400)
+    let secs_of_day = unix_secs - days * 86400
+    let d = todo.core.civil_from_days(days)
+    let hour = (secs_of_day / 3600).to_u64()
+    let minute = ((secs_of_day % 3600) / 60).to_u64()
+    let second = (secs_of_day % 60).to_u64()
+    let out: str = todo.core.date_iso(d)
+    out.push("T")
+    todo.core.pad_u64(mut out, hour, 2)
+    out.push(":")
+    todo.core.pad_u64(mut out, minute, 2)
+    out.push(":")
+    todo.core.pad_u64(mut out, second, 2)
+    out.push("Z")
+    out
+}
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        let hi: u8 = b >> 4
+        let lo: u8 = b & 0x0f
+        out.push(hex_digit(hi))
+        out.push(hex_digit(lo))
+    }
+    out
+}
+
+fn hex_digit(n: u8) -> str {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    "f"
+}
+
+pub fn token_hash(raw: str) -> str {
+    let digest = std.crypto.sha256(raw)
+    hex_of(digest)
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+pub fn vals(items: Vec<bsqlite.OwnedVal>) -> [bsqlite.OwnedVal] {
+    items.view_of()
+}
+
+pub fn p_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn p_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => .Null
+    }
+}
+
+pub fn p_int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+pub fn p_u64(n: u64) -> bsqlite.OwnedVal {
+    if n > 9_223_372_036_854_775_807 {
+        bsqlite.OwnedVal.Int(9_223_372_036_854_775_807)
+    } else {
+        bsqlite.OwnedVal.Int(n.to_i64())
+    }
+}
+
+pub fn opt_u64(row: view bsqlite.OutRow, i: u64) -> Option<u64> {
+    match opt_i64(row, i) {
+        .Some(n) => .Some(n.to_u64())
+        .None => .None
+    }
+}
+
+pub fn p_opt_u64(o: Option<u64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => bsqlite.OwnedVal.Int(n.to_i64())
+        .None => .Null
+    }
+}
+
+pub fn p_opt_int(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => .Null
+    }
+}
+
+pub fn p_bool(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(if b { 1 } else { 0 }) }
+
+pub fn p_real(f: f64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Real(f) }

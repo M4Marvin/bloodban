@@ -1,0 +1,59 @@
+namespace todo.app
+
+priv fn resp_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => std.text.from_utf8_slice(v) ?? ""
+        _ => ""
+    }
+}
+
+test "argument parser handles global flags, bool flags, and -q" {
+    let p = parse_args(["--db", "/tmp/x.db", "--full", "--preserve-order", "-q", "senior backend", "card", "ls", "dev", "--json"])
+    assert p.value("--db") is .Some("/tmp/x.db")
+    assert p.value("-q") is .Some("senior backend")
+    assert p.has("--full") && p.has("--preserve-order") && p.has("--json")
+    assert p.pos.len() == 3 && p.pos[0] == "card" && p.pos[2] == "dev"
+}
+
+test "http api auth, partial patch, 405, 201, 204 and rpc header auth" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = todo.store.open_db("/db")?
+        defer todo.store.release_db_state(move state)
+        todo.store.create_token(state, "marvin", "tok_h", "human", "human:marvin", "\"*\"", todo.core.CAP_ALL, 0)?
+        todo.store.create_token(state, "ag", "tok_a", "agent", "agent:ag", "\"*\"", 31, 0)?
+        provide { todo.store.Memory, todo.store.Sqlite(state), todo.store.PolicyGuard, todo.transport.HttpApp(todo.transport.HttpAppConfig {}), http.Call.Loopback } {
+            let health = http.call(.Get, "/api/health")
+            assert health.status == 200
+            let unauth = http.call(.Get, "/api/boards")
+            assert unauth.status == 401
+            let human_hdr = "Authorization: Bearer tok_h\r\nContent-Type: application/json\r\n"
+            let agent_hdr = "Authorization: Bearer tok_a\r\nContent-Type: application/json\r\n"
+            let dev = "{\"slug\":\"dev\",\"title\":\"Dev\",\"columns\":[{\"slug\":\"todo\",\"title\":\"To-Do\",\"kind\":\"Active\",\"is_default\":true},{\"slug\":\"done\",\"title\":\"Done\",\"kind\":\"Done\"}]}"
+            let made = http.call(.Post, "/api/boards", human_hdr.clone(), dev)
+            assert made.status == 200
+            let empty = "{\"slug\":\"empty\",\"title\":\"Empty\",\"columns\":[{\"slug\":\"todo\",\"title\":\"To-Do\",\"kind\":\"Active\",\"is_default\":true}]}"
+            assert http.call(.Post, "/api/boards", human_hdr.clone(), empty).status == 200
+            let created = http.call(.Put, "/api/boards/dev/cards/by-key/K-1", agent_hdr.clone(), "{\"title\":\"A\",\"body_md\":\"keep me\"}")
+            assert created.status == 201
+            let patch_hdr = "Authorization: Bearer tok_a\r\nContent-Type: application/json\r\nIdempotency-Key: p1\r\n"
+            let patched = http.call(.Patch, "/api/cards/1", patch_hdr, "{\"expect_version\":1,\"title\":\"B\"}")
+            assert patched.status == 200
+            let ptext = resp_text(patched)
+            assert ptext.contains("\"body_md\":\"keep me\"") && ptext.contains("\"title\":\"B\"")
+            let put = http.call(.Put, "/api/cards/1", agent_hdr.clone(), "{\"title\":\"wipe\"}")
+            assert put.status == 405
+            let none = http.call(.Post, "/api/boards/empty/next", agent_hdr.clone(), "{}")
+            assert none.status == 204
+            let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 1, op: .WhoAmI }
+            let no_hdr = http.call(.Post, "/api/rpc", "Content-Type: application/json\r\n", std.json.encode(env))
+            assert no_hdr.status == 401
+            let rpc_resp = std.json.decode<todo.core.RpcResp>(resp_text(no_hdr))?
+            assert !rpc_resp.ok
+            match rpc_resp.error {
+                .Some(e) => assert e.code is .AuthFailed
+                .None => assert false
+            }
+        }
+    }
+}

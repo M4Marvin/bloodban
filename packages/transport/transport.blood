@@ -1,0 +1,2 @@
+namespace todo.transport
+pub fn stub() -> u64 { 0 }

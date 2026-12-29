@@ -1,0 +1,2746 @@
+/// TEA reducer for the todo SPA: `init`, `on` (DOM events), `notify` (host events).
+namespace todo.web
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+priv fn decode_body<T: std.Json>(body: str) -> Option<T> {
+    if body.trim().is_empty() { return .None }
+    try {
+        .Some(std.json.decode<T>(body)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn issue(mut s: State, mut cmds: web.Cmds<Msg>, tag: ReqTag, req: web.FetchReq) {
+    let id = s.pending_reqs.once(tag)
+    cmds.fetch(id, req)
+}
+
+pub fn set_toast(mut s: State, mut cmds: web.Cmds<Msg>, kind: ToastKind, text: str) {
+    s.toast = .Some(Toast { kind, text: text.clone(), action_label: .None, action_msg: .None })
+    s.toast_seq += 1u64
+    let id = s.pending_reqs.once(.Toast(s.toast_seq))
+    cmds.timeout(id, 3200u32)
+}
+
+/// Toast with a 1-click Undo-style action, shown for 5.5s.
+pub fn set_toast_action(mut s: State, mut cmds: web.Cmds<Msg>, kind: ToastKind, text: str, label: str, msg: Msg) {
+    s.toast = .Some(Toast {
+        kind
+        text: text.clone()
+        action_label: .Some(label.clone())
+        action_msg: .Some(msg)
+    })
+    s.toast_seq += 1u64
+    let id = s.pending_reqs.once(.Toast(s.toast_seq))
+    cmds.timeout(id, 5500u32)
+}
+
+priv fn sync_title(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.set_title(document_title(s))
+}
+
+/// Auto-refresh / visibility reload gate: skipped while editing or with a modal open.
+pub fn can_auto_refresh(s: State) -> bool {
+    if !s.tab_visible { return false }
+    if s.drag_card_id is .Some(_) { return false }
+    if s.quick_add_col is .Some(_) { return false }
+    if s.modal is .Some(_) { return false }
+    if s.dialog is .Some(d) && d.editing { return false }
+    if s.pending_delete is .Some(_) { return false }
+    true
+}
+
+/// Clears pointer-drag tracking without touching the board snapshot.
+pub fn clear_drag(mut s: State) {
+    s.drag_card_id = .None
+    s.drag_pid = 0u32
+    s.drag_origin_col = ""
+    s.drag_start_x = 0.0
+    s.drag_start_y = 0.0
+    s.drag_offset_x = 0.0
+    s.drag_offset_y = 0.0
+    s.drag_card_w = 0.0
+    s.drag_client_x = 0.0
+    s.drag_client_y = 0.0
+    s.drag_active = false
+    s.drag_over_col = ""
+    s.drag_insert_idx = -1i32
+    s.drag_col_rects = []
+    s.drag_card_rects = []
+}
+
+priv fn arm_timers(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let aid = s.pending_reqs.once(.AutoRefresh)
+    s.auto_timer_id = aid
+    cmds.timeout(aid, 15_000u32)
+    let tid = s.pending_reqs.once(.ClockTick)
+    s.clock_timer_id = tid
+    cmds.timeout(tid, 10_000u32)
+}
+
+priv fn set_local_starred(mut s: State, id: u64, val: bool) {
+    let d_opt = s.dialog.clone()
+    if d_opt is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) {
+            let d2 = d.clone()
+            let det2 = det.clone()
+            det2.card.starred = val
+            d2.card = .Some(det2)
+            s.dialog = .Some(d2)
+        }
+    }
+    let sn_opt = s.snapshot.clone()
+    if sn_opt is .Some(snap) {
+        let snap2 = snap.clone()
+        for i in 0..snap2.cards.len() {
+            if snap2.cards[i].id == id { snap2.cards[i].starred = val }
+        }
+        s.snapshot = .Some(snap2)
+    }
+    let ib_opt = s.inbox.clone()
+    if ib_opt is .Some(b) {
+        let b2 = b.clone()
+        for i in 0..b2.needs_human.len() {
+            if b2.needs_human[i].id == id { b2.needs_human[i].starred = val }
+        }
+        for i in 0..b2.morning_plate.len() {
+            if b2.morning_plate[i].id == id { b2.morning_plate[i].starred = val }
+        }
+        s.inbox = .Some(b2)
+    }
+}
+
+priv fn set_local_column(mut s: State, id: u64, col_slug: str, kind: ColumnKind) {
+    let d_opt = s.dialog.clone()
+    if d_opt is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) {
+            let d2 = d.clone()
+            let det2 = det.clone()
+            det2.column_slug = col_slug.clone()
+            det2.column_kind = kind
+            d2.card = .Some(det2)
+            s.dialog = .Some(d2)
+        }
+    }
+    let sn_opt = s.snapshot.clone()
+    if sn_opt is .Some(snap) {
+        let snap2 = snap.clone()
+        for i in 0..snap2.cards.len() {
+            if snap2.cards[i].id == id {
+                snap2.cards[i].column_slug = col_slug.clone()
+                snap2.cards[i].column_kind = kind
+            }
+        }
+        s.snapshot = .Some(snap2)
+    }
+    let ib_opt = s.inbox.clone()
+    if ib_opt is .Some(b) {
+        let b2 = b.clone()
+        for i in 0..b2.needs_human.len() {
+            if b2.needs_human[i].id == id {
+                b2.needs_human[i].column_slug = col_slug.clone()
+                b2.needs_human[i].column_kind = kind
+            }
+        }
+        for i in 0..b2.morning_plate.len() {
+            if b2.morning_plate[i].id == id {
+                b2.morning_plate[i].column_slug = col_slug.clone()
+                b2.morning_plate[i].column_kind = kind
+            }
+        }
+        s.inbox = .Some(b2)
+    }
+}
+
+priv fn find_col_ref(s: State, id: u64) -> Option<ColRef> {
+    if s.dialog is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) {
+            if !det.column_slug.is_empty() { return .Some(ColRef { slug: det.column_slug.clone(), kind: det.column_kind }) }
+        }
+    }
+    match snapshot_card(s, id) {
+        .Some(c) => {
+            if !c.column_slug.is_empty() { return .Some(ColRef { slug: c.column_slug.clone(), kind: c.column_kind }) }
+        }
+        .None => ()
+    }
+    match s.inbox {
+        .Some(b) => {
+            for i in 0..b.needs_human.len() {
+                if b.needs_human[i].id == id && !b.needs_human[i].column_slug.is_empty() {
+                    return .Some(ColRef { slug: b.needs_human[i].column_slug.clone(), kind: b.needs_human[i].column_kind })
+                }
+            }
+            for i in 0..b.morning_plate.len() {
+                if b.morning_plate[i].id == id && !b.morning_plate[i].column_slug.is_empty() {
+                    return .Some(ColRef { slug: b.morning_plate[i].column_slug.clone(), kind: b.morning_plate[i].column_kind })
+                }
+            }
+        }
+        .None => ()
+    }
+    .None
+}
+
+priv fn column_title_of(s: State, slug: str) -> str {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.columns.len() {
+                if snap.columns[i].slug == slug { return snap.columns[i].title.clone() }
+            }
+        }
+        .None => ()
+    }
+    for i in 0..s.boards.len() {
+        for j in 0..s.boards[i].columns.len() {
+            if s.boards[i].columns[j].slug == slug { return s.boards[i].columns[j].title.clone() }
+        }
+    }
+    slug.clone()
+}
+
+priv fn clear_rollbacks(mut s: State, id: u64) {
+    match s.step_rollback {
+        .Some(rb) => if rb.card_id == id { s.step_rollback = .None }
+        .None => ()
+    }
+    match s.star_rollback {
+        .Some(rb) => if rb.card_id == id { s.star_rollback = .None }
+        .None => ()
+    }
+    match s.rank_rollback {
+        .Some(rb) => if rb.card_id == id { s.rank_rollback = .None }
+        .None => ()
+    }
+}
+
+priv fn rollback_card_mutations(mut s: State, id: u64) {
+    let lm_opt = s.last_move.clone()
+    match lm_opt {
+        .Some(lm) => {
+            if lm.card_id == id && !lm.prev_col_slug.is_empty() {
+                set_local_column(mut s, id, lm.prev_col_slug.clone(), lm.prev_col_kind)
+            }
+        }
+        .None => ()
+    }
+    let step_opt = s.step_rollback.clone()
+    match step_opt {
+        .Some(rb) => {
+            if rb.card_id == id {
+                s.step_rollback = .None
+                let done = 0u64
+                for i in 0..rb.steps.len() { if rb.steps[i].done { done += 1u64 } }
+                let d_opt = s.dialog.clone()
+                if d_opt is .Some(d) {
+                    if d.card_id == id && d.card is .Some(det) {
+                        let d2 = d.clone()
+                        let det2 = det.clone()
+                        det2.card.steps = rb.steps.clone()
+                        d2.card = .Some(det2)
+                        s.dialog = .Some(d2)
+                    }
+                }
+                let sn_opt = s.snapshot.clone()
+                if sn_opt is .Some(snap) {
+                    let snap2 = snap.clone()
+                    for i in 0..snap2.cards.len() {
+                        if snap2.cards[i].id == id { snap2.cards[i].steps_done = done }
+                    }
+                    s.snapshot = .Some(snap2)
+                }
+            }
+        }
+        .None => ()
+    }
+    let star_opt = s.star_rollback
+    match star_opt {
+        .Some(rb) => {
+            if rb.card_id == id {
+                s.star_rollback = .None
+                set_local_starred(mut s, id, rb.prev)
+            }
+        }
+        .None => ()
+    }
+    let rank_opt = s.rank_rollback
+    match rank_opt {
+        .Some(rb) => {
+            if rb.card_id == id {
+                s.rank_rollback = .None
+                let sn_opt = s.snapshot.clone()
+                if sn_opt is .Some(snap) {
+                    let snap2 = snap.clone()
+                    for i in 0..snap2.cards.len() {
+                        if snap2.cards[i].id == id { snap2.cards[i].rank = rb.prev_rank }
+                    }
+                    s.snapshot = .Some(snap2)
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn load_inbox(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.loading = true
+    s.inbox_events = []
+    issue(mut s, mut cmds, .Inbox, get_inbox())
+}
+
+priv fn load_inbox_events(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.inbox_events = []
+    for i in 0..s.boards.len() {
+        let b = s.boards[i]
+        issue(mut s, mut cmds, .InboxEvents(b.board.id), get_board_events(b.board.slug.clone(), 0u64, 20u64))
+    }
+}
+
+priv fn upsert_inbox_detail(mut s: State, det: CardDetail) {
+    let id = det.card.id
+    let found = false
+    for i in 0..s.inbox_details.len() {
+        if s.inbox_details[i].card.id == id {
+            s.inbox_details[i] = det.clone()
+            found = true
+        }
+    }
+    if !found { s.inbox_details.push(det.clone()) }
+}
+
+priv fn merge_inbox_events(mut s: State, list: Vec<Event>) {
+    for i in 0..list.len() {
+        let ev = list[i]
+        let dup = false
+        for j in 0..s.inbox_events.len() {
+            if s.inbox_events[j].id == ev.id { dup = true }
+        }
+        if !dup { s.inbox_events.push(ev.clone()) }
+    }
+    // Board event responses arrive concurrently; keep one global ascending order so
+    // the newest event renders first after draw_activity reverses the list.
+    let i = 1u64
+    while i < s.inbox_events.len() {
+        let key = s.inbox_events[i].clone()
+        let j = i
+        while j > 0u64 && s.inbox_events[j - 1u64].id > key.id {
+            s.inbox_events[j] = s.inbox_events[j - 1u64].clone()
+            j -= 1u64
+        }
+        s.inbox_events[j] = key
+        i += 1u64
+    }
+}
+
+priv fn load_boards(mut s: State, mut cmds: web.Cmds<Msg>) {
+    issue(mut s, mut cmds, .Boards, get_boards())
+}
+
+priv fn load_board(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.active_board_slug.is_empty() { return }
+    s.loading = true
+    let flags = CardQueryFlags { include_done: s.filters.include_done, needs_human: s.filters.only_needs_human }
+    issue(mut s, mut cmds, .BoardCards, get_board_cards(s.active_board_slug.clone(), s.filters.search_q.clone(), s.filters.filter_tag.clone(), flags))
+    issue(mut s, mut cmds, .BoardEvents, get_board_events(s.active_board_slug.clone(), 0u64, 30u64))
+}
+
+priv fn load_card(mut s: State, mut cmds: web.Cmds<Msg>, id: u64) {
+    issue(mut s, mut cmds, .Card(id), get_card(id))
+}
+
+priv fn load_home(mut s: State, mut cmds: web.Cmds<Msg>) {
+    load_inbox(mut s, mut cmds)
+    load_boards(mut s, mut cmds)
+}
+
+/// Reloads whatever the current route shows (plus the board list and the open card).
+priv fn reload_view(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.route == .Inbox { load_inbox(mut s, mut cmds) } else { load_board(mut s, mut cmds) }
+    load_boards(mut s, mut cmds)
+}
+
+priv fn refresh_dialog(mut s: State, mut cmds: web.Cmds<Msg>, id: u64) {
+    let cur = match s.dialog {
+        .Some(d) => d.card_id
+        .None => 0u64
+    }
+    if cur == id && id != 0u64 { load_card(mut s, mut cmds, id) }
+}
+
+priv fn dialog_card_id(s: State) -> u64 {
+    match s.dialog {
+        .Some(d) => d.card_id
+        .None => 0u64
+    }
+}
+
+priv fn dialog_dep_draft(s: State) -> str {
+    match s.dialog {
+        .Some(d) => d.dep_draft.trim().clone()
+        .None => ""
+    }
+}
+
+priv fn take_dialog(mut s: State) -> Option<DialogState> {
+    std.mem.replace(mut s.dialog, .None)
+}
+
+priv fn dialog_body(s: State) -> Option<str> {
+    if s.dialog is .Some(d) {
+        if d.card is .Some(det) { return .Some(det.card.body_md.clone()) }
+    }
+    .None
+}
+
+priv fn dialog_body_if(s: State, id: u64) -> Option<str> {
+    if s.dialog is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) { return .Some(det.card.body_md.clone()) }
+    }
+    .None
+}
+
+priv fn find_str_index(xs: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn known_starred(s: State, id: u64) -> bool {
+    if s.dialog is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) { return det.card.starred }
+    }
+    match snapshot_card(s, id) {
+        .Some(c) => c.starred
+        .None => false
+    }
+}
+
+// ── startup ──────────────────────────────────────────────────────────────────
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.auth = .Checking
+    s.pending_reqs = web.EffectTable.new<ReqTag>()
+    issue(mut s, mut cmds, .AuthMe, get_auth_me())
+    let sid = s.pending_reqs.once(.Storage)
+    cmds.storage_get(sid, "sidebar_collapsed")
+    let kid = s.pending_reqs.sub(.Keydown)
+    cmds.subscribe(kid, "keydown")
+    let cid = s.pending_reqs.once(.Clock)
+    cmds.clock(cid)
+    let lid = s.pending_reqs.once(.Location)
+    s.location_req_id = lid
+    cmds.location(lid)
+    let pid = s.pending_reqs.sub(.PopState)
+    cmds.subscribe(pid, "popstate")
+    let vid = s.pending_reqs.sub(.Visibility)
+    cmds.subscribe(vid, "visibility")
+    let tsid = s.pending_reqs.once(.ThemeStorage)
+    cmds.storage_get(tsid, "theme")
+    let mid = s.pending_reqs.sub(.ThemeMedia)
+    cmds.match_media(mid, "(prefers-color-scheme: dark)")
+}
+
+// ── auth ─────────────────────────────────────────────────────────────────────
+
+priv fn submit_login(mut s: State, mut cmds: web.Cmds<Msg>, payload: str) {
+    let form = web.form_parse(payload)
+    let typed: str = form.get("token") ?? ""
+    let tok = if typed.trim().is_empty() { s.login_token.trim().clone() } else { typed.trim().clone() }
+    if tok.is_empty() {
+        s.login_error = "Enter your human API token."
+        return
+    }
+    s.login_error = ""
+    s.loading = true
+    issue(mut s, mut cmds, .AuthLogin, post_auth_session(tok))
+}
+
+priv fn finish_auth_me(mut s: State, r: HttpReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.loading = false
+    if ok(r) {
+        s.auth = .Authed
+        s.error = ""
+        match decode_body<AuthMeResp>(r.body) {
+            .Some(m) => { s.actor = m.actor_id }
+            .None => ()
+        }
+        load_home(mut s, mut cmds)
+        arm_timers(mut s, mut cmds)
+        return true
+    }
+    s.auth = .Locked
+    s.error = ""
+    true
+}
+
+priv fn finish_auth_login(mut s: State, r: HttpReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.loading = false
+    if ok(r) {
+        s.auth = .Authed
+        s.login_token = ""
+        s.login_error = ""
+        s.error = ""
+        match decode_body<AuthMeResp>(r.body) {
+            .Some(m) => { s.actor = m.actor_id }
+            .None => ()
+        }
+        load_home(mut s, mut cmds)
+        if s.route == .Board && !s.active_board_slug.is_empty() { load_board(mut s, mut cmds) }
+        arm_timers(mut s, mut cmds)
+        return true
+    }
+    s.auth = .Locked
+    if r.status == 403u32 {
+        s.login_error = "This token belongs to an agent. Sign in with a human token."
+    } else {
+        s.login_error = error_message(r)
+    }
+    true
+}
+
+// ── task actions ─────────────────────────────────────────────────────────────
+
+priv fn open_board(mut s: State, mut cmds: web.Cmds<Msg>, id: u64) -> bool {
+    clear_drag(mut s)
+    s.drag_suppress_click = false
+    s.drag_suppress_card_id = .None
+    let idx = board_index_of_id(s, id)
+    let .Some(i) = idx else { return false }
+    s.active_board_slug = s.boards[i].board.slug.clone()
+    s.route = .Board
+    s.dialog = .None
+    s.mobile_drawer_open = false
+    s.mobile_switcher_open = false
+    s.snapshot = .None
+    s.board_events = []
+    s.filters = Filters.new()
+    load_board(mut s, mut cmds)
+    cmds.push_state("/boards/${s.active_board_slug}")
+    sync_title(mut s, mut cmds)
+    true
+}
+
+priv fn go_inbox(mut s: State, mut cmds: web.Cmds<Msg>) {
+    clear_drag(mut s)
+    s.drag_suppress_click = false
+    s.drag_suppress_card_id = .None
+    s.route = .Inbox
+    s.dialog = .None
+    s.mobile_drawer_open = false
+    s.mobile_switcher_open = false
+    load_inbox(mut s, mut cmds)
+    cmds.push_state("/inbox")
+    sync_title(mut s, mut cmds)
+}
+
+/// Applies a boot `location` or `popstate` route without pushing history.
+priv fn apply_desired(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.auth != .Authed { return }
+    if s.desired_route is .None { return }
+    if s.dialog is .Some(d) && d.editing { return }
+    clear_drag(mut s)
+    s.drag_suppress_click = false
+    s.drag_suppress_card_id = .None
+    let dr0 = std.mem.replace(mut s.desired_route, .None)
+    let .Some(dr) = dr0 else { return }
+    match dr.card_id {
+        .Some(cid) => {
+            s.dialog = .Some(DialogState.new(cid))
+            load_card(mut s, mut cmds, cid)
+            cmds.focus_sel_section("#dialog-title")
+            sync_title(mut s, mut cmds)
+            return
+        }
+        .None => ()
+    }
+    if dr.route == .Board {
+        if !s.boards_loaded {
+            s.desired_route = .Some(dr)
+            return
+        }
+        let found = false
+        for i in 0..s.boards.len() {
+            if s.boards[i].board.slug == dr.board_slug { found = true }
+        }
+        if !found { return }
+        if s.active_board_slug != dr.board_slug || s.route != .Board {
+            s.active_board_slug = dr.board_slug.clone()
+            s.route = .Board
+            s.dialog = .None
+            s.snapshot = .None
+            s.board_events = []
+            s.filters = Filters.new()
+            load_board(mut s, mut cmds)
+        }
+        sync_title(mut s, mut cmds)
+    } else {
+        if s.route != .Inbox || s.dialog is .Some(_) {
+            s.route = .Inbox
+            s.dialog = .None
+            load_inbox(mut s, mut cmds)
+        }
+        sync_title(mut s, mut cmds)
+    }
+}
+
+priv fn toggle_column(mut s: State, idx: u32) -> bool {
+    let i = idx.to_u64()
+    let slug = match s.snapshot {
+        .Some(snap) => {
+            if i < snap.columns.len() { snap.columns[i].slug.clone() } else { return false }
+        }
+        .None => return false
+    }
+    match find_str_index(s.filters.collapsed_cols, slug) {
+        .Some(p) => {
+            let _ = s.filters.collapsed_cols.remove(p) catch { NotFound { .. } => return true }
+        }
+        .None => { s.filters.collapsed_cols.push(slug) }
+    }
+    true
+}
+
+priv fn move_card_to_kind(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, kind: ColumnKind) -> bool {
+    let target = match board_slug_for_card(s, id) {
+        .Some(slug) => column_slug_for_board_kind(s, slug, kind)
+        .None => column_slug_for_kind(s, kind)
+    }
+    match target {
+        .Some(col) => {
+            let prev = find_col_ref(s, id)
+            match prev {
+                .Some(pr) => {
+                    s.last_move = .Some(LastMove { card_id: id, prev_col_slug: pr.slug.clone(), prev_col_kind: pr.kind })
+                }
+                .None => {
+                    s.last_move = .Some(LastMove { card_id: id, prev_col_slug: "", prev_col_kind: .Active })
+                }
+            }
+            set_local_column(mut s, id, col.clone(), kind)
+            issue(mut s, mut cmds, .CardMove(id), post_move(id, MoveReqBody { column: col.clone() }))
+            let title = column_title_of(s, col.clone())
+            set_toast_action(mut s, mut cmds, .Ok, "Moved to ${title}", "Undo", .UndoLastMove)
+        }
+        .None => {
+            set_toast(mut s, mut cmds, .Error, "This board has no matching column.")
+        }
+    }
+    true
+}
+
+priv fn do_undo_last_move(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let lm0 = std.mem.replace(mut s.last_move, .None)
+    let .Some(lm) = lm0 else { return false }
+    if lm.prev_col_slug.is_empty() { return false }
+    set_local_column(mut s, lm.card_id, lm.prev_col_slug.clone(), lm.prev_col_kind)
+    issue(mut s, mut cmds, .CardMove(lm.card_id), post_move(lm.card_id, MoveReqBody { column: lm.prev_col_slug.clone() }))
+    set_toast(mut s, mut cmds, .Ok, "Moved back.")
+    true
+}
+
+priv fn lookup_card_title(s: State, id: u64) -> str {
+    if s.dialog is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) { return det.card.title.clone() }
+    }
+    match snapshot_card(s, id) {
+        .Some(c) => { return c.title.clone() }
+        .None => ()
+    }
+    match s.inbox {
+        .Some(b) => {
+            for i in 0..b.needs_human.len() {
+                if b.needs_human[i].id == id { return b.needs_human[i].title.clone() }
+            }
+            for i in 0..b.morning_plate.len() {
+                if b.morning_plate[i].id == id { return b.morning_plate[i].title.clone() }
+            }
+        }
+        .None => ()
+    }
+    "#${id}"
+}
+
+/// Optimistic Undo-over-confirmation delete: hide the card, arm a 5.5s Undo window,
+/// and send the DELETE only when that window closes. Flushes a prior pending delete first.
+priv fn begin_delete(mut s: State, mut cmds: web.Cmds<Msg>, id: u64) -> bool {
+    if id == 0u64 { return false }
+    match s.pending_delete {
+        .Some(prev) => {
+            issue(mut s, mut cmds, .CardDelete(prev.card_id), delete_card(prev.card_id))
+        }
+        .None => ()
+    }
+    let title = lookup_card_title(s, id)
+    let seq = s.next_delete_seq
+    s.next_delete_seq = seq + 1u64
+    s.pending_delete = .Some(PendingDelete { card_id: id, seq, title })
+    if s.dialog is .Some(d) {
+        if d.card_id == id { s.dialog = .None }
+    }
+    cmds.push_state(current_path(s))
+    sync_title(mut s, mut cmds)
+    set_toast_action(mut s, mut cmds, .Ok, "Deleted card", "Undo", .CancelPendingDelete(seq))
+    let tid = s.pending_reqs.once(.PendingDelete(seq))
+    cmds.timeout(tid, 5500u32)
+    true
+}
+
+priv fn do_quick_add_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let idx0 = s.quick_add_col
+    let .Some(idx) = idx0 else { return false }
+    let title = s.quick_add_title.trim().clone()
+    if title.is_empty() { return false }
+    let slug = match s.snapshot {
+        .Some(snap) => {
+            let i = idx.to_u64()
+            if i < snap.columns.len() { snap.columns[i].slug.clone() } else { return false }
+        }
+        .None => return false
+    }
+    let seq = s.next_card_seq
+    s.next_card_seq = seq + 1u64
+    let key = "ui-${s.now_ms.to_u64()}-${seq}"
+    let body = UpsertCardBody { title, column: .Some(slug), assignee_kind: .Any }
+    issue(mut s, mut cmds, .CardUpsert, put_card_by_key(s.active_board_slug.clone(), key, body))
+    s.quick_add_col = .None
+    s.quick_add_title = ""
+    true
+}
+
+priv fn do_rank_move(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, up: bool) -> bool {
+    let .Some(card) = snapshot_card(s, id) else { return false }
+    let slug = card.column_slug.clone()
+    let ids = column_rank_ids(s, slug.clone())
+    let pos = 0u64
+    let found = false
+    for i in 0..ids.len() {
+        if ids[i] == id { pos = i; found = true }
+    }
+    if !found { return false }
+    let ranks: Vec<f64> = []
+    for i in 0..ids.len() {
+        ranks.push(snapshot_rank(s, ids[i]) ?? 0.0)
+    }
+    let new_rank0 = rank_after_move(ranks, pos, up)
+    let .Some(new_rank) = new_rank0 else { return false }
+    let prev_rank = card.rank
+    s.rank_rollback = .Some(RankRollback { card_id: id, prev_rank })
+    let sn_opt = s.snapshot.clone()
+    if sn_opt is .Some(snap) {
+        let snap2 = snap.clone()
+        for i in 0..snap2.cards.len() {
+            if snap2.cards[i].id == id { snap2.cards[i].rank = new_rank }
+        }
+        s.snapshot = .Some(snap2)
+    }
+    issue(mut s, mut cmds, .CardPatch(id), patch_card(id, patch_rank(new_rank)))
+    true
+}
+
+priv fn do_dep_add(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, blocked_by_id: u64, remove: bool) -> bool {
+    if id == 0u64 || blocked_by_id == 0u64 { return false }
+    if !remove && blocked_by_id == id { return false }
+    issue(mut s, mut cmds, .CardDep(id), post_dep(id, blocked_by_id, remove))
+    true
+}
+
+priv fn toggle_theme(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    s.theme = if s.theme == .Dark { .Light } else { .Dark }
+    s.theme_overridden = true
+    let wire = theme_wire(s.theme)
+    cmds.set_doc_attr("data-theme", wire.clone())
+    cmds.storage_set("theme", wire)
+    true
+}
+
+priv fn remove_inbox_handoff(mut s: State, id: u64) {
+    if s.inbox is .Some(b) {
+        let out: Vec<CardSummary> = []
+        for i in 0..b.needs_human.len() {
+            if b.needs_human[i].id != id { out.push(b.needs_human[i].clone()) }
+        }
+        s.inbox = .Some(InboxBriefing {
+            needs_human: out
+            morning_plate: b.morning_plate.clone()
+            agent_digest: b.agent_digest.clone()
+        })
+    }
+}
+
+priv fn run_cmdk(mut s: State, mut cmds: web.Cmds<Msg>, msg: Msg) -> bool {
+    match msg {
+        .GoInbox => { go_inbox(mut s, mut cmds); true }
+        .GoBoard(id) => open_board(mut s, mut cmds, id),
+        .OpenNewCard => {
+            s.mobile_switcher_open = false
+            if s.active_board_slug.is_empty() {
+                set_toast(mut s, mut cmds, .Error, "Open a board first.")
+                true
+            } else {
+                let f = NewCardForm.new()
+                f.column = default_column_slug(s)
+                s.modal = .Some(.NewCard(f))
+                true
+            }
+        }
+        .OpenNewBoard => { s.mobile_switcher_open = false; s.modal = .Some(.NewBoard(NewBoardForm.new())); true }
+        .ToggleTheme => toggle_theme(mut s, mut cmds),
+        .Refresh => { reload_view(mut s, mut cmds); true }
+        .OpenRollback => { s.modal = .Some(.Rollback(RollbackForm.new())); true }
+        .ShortcutsOpen => { s.modal = .Some(.Shortcuts); true }
+        .OpenCard(id) => on(mut s, .OpenCard(id), web.Event.empty(), mut cmds),
+        _ => false
+    }
+}
+
+priv fn default_column_slug(s: State) -> str {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.columns.len() {
+                if snap.columns[i].is_default { return snap.columns[i].slug.clone() }
+            }
+            if snap.columns.len() > 0u64 { return snap.columns[0].slug.clone() }
+            ""
+        }
+        .None => ""
+    }
+}
+
+// ── dialog mutations ─────────────────────────────────────────────────────────
+
+priv fn dialog_edit_start(move d: DialogState) -> DialogState {
+    let c = d.card.clone()
+    let d2 = d
+    match c {
+        .Some(det) => {
+            d2.edit_title = det.card.title.clone()
+            d2.edit_body = det.card.body_md.clone()
+            d2.edit_due = det.card.due_at ?? ""
+            d2.edit_rank = "${det.card.rank}"
+            d2.edit_tags = tags_to_csv(det.card.tags)
+            d2.edit_tags_list = det.card.tags.clone()
+            d2.edit_tag_draft = ""
+            d2.assignee_kind = det.card.assignee_kind
+            d2.editing = true
+        }
+        .None => ()
+    }
+    d2
+}
+
+priv fn do_dialog_save(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let c = d.card.clone()
+    let .Some(det) = c else {
+        s.dialog = .Some(d)
+        return false
+    }
+    let old = det.card
+    let title_opt: Option<str> = .None
+    let tnew = d.edit_title.trim().clone()
+    if tnew != old.title && !tnew.is_empty() { title_opt = .Some(tnew) }
+    let body_opt: Option<str> = .None
+    if d.edit_body != old.body_md { body_opt = .Some(d.edit_body.clone()) }
+    let due_opt: Option<Option<str>> = .None
+    let dne = d.edit_due.trim().clone()
+    let dold = old.due_at ?? ""
+    if dne != dold {
+        if dne.is_empty() { due_opt = .Some(.None) } else { due_opt = .Some(.Some(dne)) }
+    }
+    let tags_opt: Option<Vec<Tag>> = .None
+    let parsed_tags = parse_tags_csv(d.edit_tags.clone())
+    if !tags_equal(d.edit_tags_list.clone(), old.tags.clone()) {
+        tags_opt = .Some(d.edit_tags_list.clone())
+    } else if tags_to_csv(parsed_tags.clone()) != tags_to_csv(old.tags.clone()) {
+        tags_opt = .Some(reconcile_tag_colors(old.tags.clone(), parsed_tags))
+    }
+    let assignee_opt: Option<AssigneeKind> = .None
+    if d.assignee_kind != old.assignee_kind { assignee_opt = .Some(d.assignee_kind) }
+    let rank_opt: Option<f64> = .None
+    let rtxt = d.edit_rank.trim().clone()
+    if !rtxt.is_empty() {
+        let parsed_rank: Option<f64> = try {
+            .Some(std.num.parse_f64(rtxt)?)
+        } catch {
+            _ => .None
+        }
+        match parsed_rank {
+            .Some(rv) => { if rv != old.rank { rank_opt = .Some(rv) } }
+            .None => ()
+        }
+    }
+    let changed = title_opt is .Some(_) || body_opt is .Some(_) || due_opt is .Some(_)
+        || tags_opt is .Some(_) || rank_opt is .Some(_) || assignee_opt is .Some(_)
+    let d2 = d
+    d2.editing = false
+    s.dialog = .Some(d2)
+    if changed {
+        let tags_json: Option<str> = match tags_opt {
+            .Some(t) => .Some(std.json.encode(t))
+            .None => .None
+        }
+        let rank_json: Option<str> = match rank_opt {
+            .Some(v) => .Some("${v}")
+            .None => .None
+        }
+        let patch = patch_edits_full(title_opt, body_opt, due_opt, tags_json, rank_json, assignee_opt, .Some(old.version))
+        issue(mut s, mut cmds, .CardPatch(old.id), patch_card(old.id, patch))
+    }
+    true
+}
+
+priv fn do_step_toggle(mut s: State, mut cmds: web.Cmds<Msg>, idx: u32) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let c = d.card.clone()
+    let issued = false
+    match c {
+        .Some(det) => {
+            let steps = det.card.steps.clone()
+            let i = idx.to_u64()
+            if i < steps.len() {
+                let prev = steps.clone()
+                let next = steps.clone()
+                next[i].done = !next[i].done
+                let new_done = next[i].done
+                // Optimistic local flip in the dialog and snapshot counter.
+                let det2 = det.clone()
+                det2.card.steps = next.clone()
+                let d2 = d.clone()
+                d2.card = .Some(det2)
+                s.dialog = .Some(d2)
+                s.step_rollback = .Some(StepRollback { card_id: d.card_id, steps: prev })
+                let sn_opt = s.snapshot.clone()
+                if sn_opt is .Some(snap) {
+                    let snap2 = snap.clone()
+                    for si in 0..snap2.cards.len() {
+                        if snap2.cards[si].id == d.card_id {
+                            let cur = snap2.cards[si].steps_done
+                            if new_done {
+                                if cur < snap2.cards[si].steps_total { snap2.cards[si].steps_done = cur + 1u64 }
+                            } else {
+                                if cur > 0u64 { snap2.cards[si].steps_done = cur - 1u64 }
+                            }
+                        }
+                    }
+                    s.snapshot = .Some(snap2)
+                }
+                issue(mut s, mut cmds, .CardPatch(d.card_id), patch_card(d.card_id, patch_steps(next)))
+                issued = true
+            }
+        }
+        .None => ()
+    }
+    if !issued { s.dialog = .Some(d) }
+    issued
+}
+
+priv fn do_step_add(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let text = d.step_draft.trim().clone()
+    if text.is_empty() {
+        s.dialog = .Some(d)
+        return false
+    }
+    let c = d.card.clone()
+    let done = false
+    match c {
+        .Some(det) => {
+            let steps = det.card.steps.clone()
+            let max_id = 0u64
+            for i in 0..steps.len() {
+                if steps[i].id.starts_with("s") {
+                    let n = std.num.parse_u64(steps[i].id[1u64..steps[i].id.len()].clone()) ?? 0u64
+                    if n > max_id { max_id = n }
+                }
+            }
+            let id = "s${max_id + 1u64}"
+            let next = steps.clone()
+            next.push(Step { id, text: text.clone(), done: false })
+            issue(mut s, mut cmds, .CardPatch(d.card_id), patch_card(d.card_id, patch_steps(next)))
+            done = true
+        }
+        .None => ()
+    }
+    let d2 = d
+    if done { d2.step_draft = "" }
+    s.dialog = .Some(d2)
+    true
+}
+
+priv fn do_comment_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let text = d.comment_draft.trim().clone()
+    if text.is_empty() {
+        s.dialog = .Some(d)
+        return false
+    }
+    issue(mut s, mut cmds, .CardComment(d.card_id), post_comment(d.card_id, CommentReqBody { body_md: text, kind: .Note }))
+    let d2 = d
+    d2.comment_draft = ""
+    s.dialog = .Some(d2)
+    true
+}
+
+priv fn do_approve_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let note = d.approve_note.trim().clone()
+    let choice = d.approve_choice.clone()
+    issue(mut s, mut cmds, .CardApprove(d.card_id), post_approve(d.card_id, ApproveReqBody { note, choice }))
+    s.dialog = .Some(d)
+    true
+}
+
+priv fn do_approve_pick(mut s: State, idx: u32) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let picked: Option<str> = .None
+    let c = d.card.clone()
+    match c {
+        .Some(det) => {
+            match det.card.human_prompt {
+                .Some(p) => {
+                    let i = idx.to_u64()
+                    if i < p.options.len() { picked = .Some(p.options[i].clone()) }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let d2 = d
+    match picked {
+        .Some(v) => { d2.approve_choice = v }
+        .None => ()
+    }
+    s.dialog = .Some(d2)
+    true
+}
+
+priv fn column_kind_of(s: State, slug: str) -> ColumnKind {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.columns.len() {
+                if snap.columns[i].slug == slug { return snap.columns[i].kind }
+            }
+        }
+        .None => ()
+    }
+    for i in 0..s.boards.len() {
+        for j in 0..s.boards[i].columns.len() {
+            if s.boards[i].columns[j].slug == slug { return s.boards[i].columns[j].kind }
+        }
+    }
+    .Active
+}
+
+priv fn do_move_pick(mut s: State, mut cmds: web.Cmds<Msg>, slug: str) -> bool {
+    let col = slug.trim().clone()
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let d2 = d
+    d2.move_menu_open = false
+    let id = d2.card_id
+    s.dialog = .Some(d2)
+    if col.is_empty() { return false }
+    let prev = find_col_ref(s, id)
+    match prev {
+        .Some(pr) => {
+            s.last_move = .Some(LastMove { card_id: id, prev_col_slug: pr.slug.clone(), prev_col_kind: pr.kind })
+        }
+        .None => {
+            s.last_move = .Some(LastMove { card_id: id, prev_col_slug: "", prev_col_kind: .Active })
+        }
+    }
+    let kind = column_kind_of(s, col.clone())
+    set_local_column(mut s, id, col.clone(), kind)
+    issue(mut s, mut cmds, .CardMove(id), post_move(id, MoveReqBody { column: col.clone() }))
+    let title = column_title_of(s, col.clone())
+    set_toast_action(mut s, mut cmds, .Ok, "Moved to ${title}", "Undo", .UndoLastMove)
+    true
+}
+
+priv fn note_copy_text(body: str) -> str {
+    let blocks = extract_code_blocks(body.clone())
+    if blocks.len() > 0u64 { return blocks[0].code.clone() }
+    body.clone()
+}
+
+priv fn do_plate_copy(mut s: State, mut cmds: web.Cmds<Msg>, id: u64) -> bool {
+    match dialog_body_if(s, id) {
+        .Some(body) => {
+            cmds.clipboard_write(note_copy_text(body))
+            s.plate_copied_id = .Some(id)
+            set_toast(mut s, mut cmds, .Ok, "Copied note.")
+        }
+        .None => {
+            issue(mut s, mut cmds, .CopyCard(id), get_card(id))
+        }
+    }
+    true
+}
+
+priv fn do_copy_block(mut s: State, mut cmds: web.Cmds<Msg>, idx: u32) -> bool {
+    let .Some(md) = dialog_body(s) else { return false }
+    let blocks = extract_code_blocks(md)
+    let i = idx.to_u64()
+    if i >= blocks.len() { return false }
+    cmds.clipboard_write(blocks[i].code.clone())
+    let d0 = take_dialog(mut s)
+    match d0 {
+        .Some(d) => {
+            let d2 = d
+            d2.copied_block_idx = .Some(idx)
+            s.dialog = .Some(d2)
+        }
+        .None => s.dialog = .None
+    }
+    true
+}
+
+priv fn edit_new_card(mut s: State, msg: Msg, value: str) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    match m0 {
+        .Some(.NewCard(f)) => {
+            let f2 = f
+            if msg == .NewCardTitleInput { f2.title = value.clone() }
+            else if msg == .NewCardBodyInput { f2.body_md = value.clone() }
+            else if msg == .NewCardDueInput { f2.due_at = value.clone() }
+            else if msg == .NewCardExternalKeyInput { f2.external_key = value.trim().clone() }
+            else if msg == .NewCardStarredToggle { f2.starred = !f2.starred }
+            else if msg == .NewCardAssigneePick { f2.assignee_kind = parse_assignee(value.clone()) }
+            else { f2.column = value.trim().clone() }
+            s.modal = .Some(.NewCard(f2))
+        }
+        .Some(other) => { s.modal = .Some(other) }
+        .None => ()
+    }
+    true
+}
+
+priv fn do_new_card_due_preset(mut s: State, days: i32) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    match m0 {
+        .Some(.NewCard(f)) => {
+            let f2 = f
+            if days < 0i32 {
+                f2.due_at = ""
+            } else {
+                f2.due_at = due_preset_iso(s.now_ms.to_i64(), days.to_i64())
+            }
+            s.modal = .Some(.NewCard(f2))
+        }
+        .Some(other) => { s.modal = .Some(other) }
+        .None => ()
+    }
+    true
+}
+
+priv fn do_new_card_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    if s.active_board_slug.is_empty() {
+        set_toast(mut s, mut cmds, .Error, "Open a board first.")
+        return true
+    }
+    let m0 = std.mem.replace(mut s.modal, .None)
+    let .Some(m) = m0 else { return true }
+    match m {
+        .NewCard(f) => {
+            let title = f.title.trim().clone()
+            if title.is_empty() {
+                s.modal = .Some(.NewCard(f))
+                set_toast(mut s, mut cmds, .Error, "Enter a title.")
+                return true
+            }
+            let seq = s.next_card_seq
+            s.next_card_seq = seq + 1u64
+            let key = if f.external_key.is_empty() { "ui-${s.now_ms.to_u64()}-${seq}" } else { f.external_key.clone() }
+            let col: Option<str> = if f.column.is_empty() { .None } else { .Some(f.column.clone()) }
+            let due: Option<str> = if f.due_at.trim().is_empty() { .None } else { .Some(f.due_at.trim().clone()) }
+            let body = UpsertCardBody { title, column: col, body_md: f.body_md.clone(), due_at: due, starred: f.starred, assignee_kind: f.assignee_kind }
+            issue(mut s, mut cmds, .CardUpsert, put_card_by_key(s.active_board_slug.clone(), key, body))
+        }
+        other => { s.modal = .Some(other) }
+    }
+    true
+}
+
+priv fn edit_new_board(mut s: State, msg: Msg, value: str) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    match m0 {
+        .Some(.NewBoard(f)) => {
+            let f2 = f
+            if msg == .NewBoardSlugInput { f2.slug = value.clone() }
+            else if msg == .NewBoardTitleInput { f2.title = value.clone() }
+            else if msg == .NewBoardPolicyPick { f2.policy = if value.trim() == "Outreach" { .Outreach } else { .Default } }
+            s.modal = .Some(.NewBoard(f2))
+        }
+        .Some(other) => { s.modal = .Some(other) }
+        .None => ()
+    }
+    true
+}
+
+priv fn do_new_board_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    let .Some(m) = m0 else { return true }
+    match m {
+        .NewBoard(f) => {
+            let slug = f.slug.trim().clone()
+            let title = f.title.trim().clone()
+            if slug.is_empty() || title.is_empty() {
+                s.modal = .Some(.NewBoard(f))
+                set_toast(mut s, mut cmds, .Error, "Slug and title are required.")
+                return true
+            }
+            s.pending_board_slug = slug.clone()
+            let policy = f.policy
+            let outreach = policy == .Outreach
+            let columns: Vec<ColumnSpec> = if outreach {
+                [
+                    ColumnSpec { slug: "today", title: "Today", kind: .Active, is_default: true, position: 100.0 }
+                    ColumnSpec { slug: "follow-up", title: "Follow-Up", kind: .Waiting, is_default: false, position: 200.0 }
+                    ColumnSpec { slug: "replied", title: "Replied", kind: .Replied, is_default: false, position: 300.0 }
+                    ColumnSpec { slug: "not-now", title: "Not Now", kind: .Parked, is_default: false, position: 400.0 }
+                    ColumnSpec { slug: "done", title: "Done", kind: .Done, is_default: false, position: 500.0 }
+                ]
+            } else {
+                [
+                    ColumnSpec { slug: "backlog", title: "Backlog", kind: .Active, is_default: true, position: 100.0 }
+                    ColumnSpec { slug: "doing", title: "Doing", kind: .InProgress, is_default: false, position: 200.0 }
+                    ColumnSpec { slug: "needs-human", title: "Needs Human", kind: .WaitingHuman, is_default: false, position: 300.0 }
+                    ColumnSpec { slug: "not-now", title: "Not Now", kind: .Parked, is_default: false, position: 400.0 }
+                    ColumnSpec { slug: "done", title: "Done", kind: .Done, is_default: false, position: 500.0 }
+                ]
+            }
+            let human_only: Vec<str> = if outreach { ["done".clone(), "replied".clone()] } else { [] }
+            let body = EnsureBoardBody {
+                slug
+                title
+                policy
+                wip_limit: if outreach { .Some(3u64) } else { .None }
+                human_only_cols: human_only
+                columns
+            }
+            issue(mut s, mut cmds, .EnsureBoard, post_boards(body))
+        }
+        other => { s.modal = .Some(other) }
+    }
+    true
+}
+
+priv fn edit_rollback(mut s: State, msg: Msg, value: str) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    match m0 {
+        .Some(.Rollback(f)) => {
+            let f2 = f
+            if msg == .RollbackActorInput { f2.actor = value.clone() }
+            else if msg == .RollbackSinceInput { f2.since = value.clone() }
+            else { f2.dry_run = !f2.dry_run }
+            s.modal = .Some(.Rollback(f2))
+        }
+        .Some(other) => { s.modal = .Some(other) }
+        .None => ()
+    }
+    true
+}
+
+priv fn do_rollback_submit(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let m0 = std.mem.replace(mut s.modal, .None)
+    let .Some(m) = m0 else { return true }
+    match m {
+        .Rollback(f) => {
+            let actor = f.actor.trim().clone()
+            let since = f.since.trim().clone()
+            if actor.is_empty() || since.is_empty() {
+                s.modal = .Some(.Rollback(f))
+                set_toast(mut s, mut cmds, .Error, "Actor and since time are required.")
+                return true
+            }
+            issue(mut s, mut cmds, .Rollback, post_rollback(RollbackReqBody { actor, since, dry_run: f.dry_run }))
+        }
+        other => { s.modal = .Some(other) }
+    }
+    true
+}
+
+priv fn inbox_draft_index(mut s: State, id: u64) -> u64 {
+    for i in 0..s.inbox_drafts.len() {
+        if s.inbox_drafts[i].card_id == id { return i }
+    }
+    s.inbox_drafts.push(HandoffDraft { card_id: id, note: "", choice: "" })
+    s.inbox_drafts.len() - 1u64
+}
+
+priv fn approve_card(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, note: str, choice: str, to_kind: Option<ColumnKind>) {
+    let to_col: Option<str> = match to_kind {
+        .Some(k) => match board_slug_for_card(s, id) {
+            .Some(slug) => column_slug_for_board_kind(s, slug, k)
+            .None => column_slug_for_kind(s, k)
+        }
+        .None => .None
+    }
+    if to_kind is .Some(_) && to_col is .None {
+        set_toast(mut s, mut cmds, .Error, "This board has no matching column.")
+        return
+    }
+    issue(mut s, mut cmds, .CardApprove(id), post_approve(id, ApproveReqBody { note: note.clone(), choice: choice.clone(), to_col }))
+    let idx = inbox_draft_index(mut s, id)
+    s.inbox_drafts[idx].note = ""
+    s.inbox_drafts[idx].choice = ""
+    // Optimistic: drop the handoff from Needs You right away.
+    remove_inbox_handoff(mut s, id)
+}
+
+priv fn do_approve_to(mut s: State, mut cmds: web.Cmds<Msg>, kind: ColumnKind) -> bool {
+    let d0 = take_dialog(mut s)
+    let .Some(d) = d0 else { return false }
+    let note = d.approve_note.trim().clone()
+    let choice = d.approve_choice.clone()
+    let id = d.card_id
+    s.dialog = .Some(d)
+    approve_card(mut s, mut cmds, id, note, choice, .Some(kind))
+    true
+}
+
+priv fn inbox_approve(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, kind: ColumnKind) -> bool {
+    let d = inbox_draft(s, id)
+    approve_card(mut s, mut cmds, id, d.note, d.choice, .Some(kind))
+    true
+}
+
+// ── pointer drag-and-drop ────────────────────────────────────────────────────
+
+priv fn parse_f64_opt(txt: str) -> Option<f64> {
+    if txt.is_empty() { return .None }
+    let out: Option<f64> = try { .Some(std.num.parse_f64(txt)?) } catch { _ => .None }
+    out
+}
+
+priv fn parse_line_rect(line: str) -> Option<DragRect> {
+    let parts = line.split(",")
+    if parts.len() < 5u64 { return .None }
+    let p0 = parts[0].trim().clone()
+    let p1 = parts[1].trim().clone()
+    let p2 = parts[2].trim().clone()
+    let p3 = parts[3].trim().clone()
+    let idtxt = parts[4].trim().clone()
+    if idtxt.is_empty() { return .None }
+    let l_opt = parse_f64_opt(p0)
+    let .Some(left) = l_opt else { return .None }
+    let t_opt = parse_f64_opt(p1)
+    let .Some(top) = t_opt else { return .None }
+    let w_opt = parse_f64_opt(p2)
+    let .Some(width) = w_opt else { return .None }
+    let h_opt = parse_f64_opt(p3)
+    let .Some(height) = h_opt else { return .None }
+    .Some(DragRect { id: idtxt, left, top, width, height })
+}
+
+priv fn parse_measure_rects(payload: str) -> Vec<DragRect> {
+    let out: Vec<DragRect> = []
+    let lines = payload.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if !line.is_empty() {
+            match parse_line_rect(line) {
+                .Some(r) => out.push(r),
+                .None => ()
+            }
+        }
+    }
+    out
+}
+
+priv fn interval_dist(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 }
+}
+
+priv fn hit_col_rect(rects: Vec<DragRect>, cx: f64, cy: f64) -> Option<DragRect> {
+    let best: Option<DragRect> = .None
+    let best_h = 1000000000.0
+    let best_v = 1000000000.0
+    for i in 0..rects.len() {
+        let r = rects[i].clone()
+        if cx >= r.left && cx <= r.left + r.width && cy >= r.top && cy <= r.top + r.height {
+            return .Some(r)
+        }
+        let hd = interval_dist(cx, r.left, r.left + r.width)
+        let vd = interval_dist(cy, r.top, r.top + r.height)
+        if hd < best_h - 0.001 || (hd <= best_h + 0.001 && vd < best_v) {
+            best_h = hd
+            best_v = vd
+            best = .Some(r)
+        }
+    }
+    best
+}
+
+priv fn column_other_ids(s: State, slug: str, exclude_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let idxs = sorted_column_cards(s, slug)
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..idxs.len() {
+                let c = snap.cards[idxs[i]]
+                if c.id != exclude_id { out.push(c.id) }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn column_pos_of(s: State, slug: str, id: u64) -> u64 {
+    let idxs = sorted_column_cards(s, slug)
+    let pos = 0u64
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..idxs.len() {
+                if snap.cards[idxs[i]].id == id { pos = i }
+            }
+        }
+        .None => ()
+    }
+    pos
+}
+
+priv fn drag_rank_at(s: State, target_ids: Vec<u64>, pos: u64) -> f64 {
+    let n = target_ids.len()
+    if n == 0u64 { return 1000.0 }
+    if pos == 0u64 { return (snapshot_rank(s, target_ids[0]) ?? 0.0) - 1000.0 }
+    if pos >= n { return (snapshot_rank(s, target_ids[n - 1u64]) ?? 0.0) + 1000.0 }
+    let prev_rank = snapshot_rank(s, target_ids[pos - 1u64]) ?? 0.0
+    let next_rank = snapshot_rank(s, target_ids[pos]) ?? 0.0
+    if prev_rank == next_rank { prev_rank + 0.5 } else { (prev_rank + next_rank) / 2.0 }
+}
+
+priv fn set_local_rank(mut s: State, id: u64, rank: f64) {
+    let sn_opt = s.snapshot.clone()
+    if sn_opt is .Some(snap) {
+        let snap2 = snap.clone()
+        for i in 0..snap2.cards.len() {
+            if snap2.cards[i].id == id { snap2.cards[i].rank = rank }
+        }
+        s.snapshot = .Some(snap2)
+    }
+    if s.dialog is .Some(d) {
+        if d.card_id == id && d.card is .Some(det) {
+            let det2 = det.clone()
+            det2.card.rank = rank
+            let d2 = d.clone()
+            d2.card = .Some(det2)
+            s.dialog = .Some(d2)
+        }
+    }
+}
+
+priv fn card_pointer_down(mut s: State, value: str, id: u64, mut cmds: web.Cmds<Msg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if pe.buttons != 1u32 { return false }
+    if s.dialog is .Some(_) { return false }
+    if s.quick_add_col is .Some(_) { return false }
+    let card_opt = snapshot_card(s, id)
+    let .Some(card) = card_opt else { return false }
+    clear_drag(mut s)
+    let origin = card.column_slug.clone()
+    s.drag_card_id = .Some(id)
+    s.drag_pid = pe.pointer_id
+    s.drag_origin_col = origin.clone()
+    s.drag_start_x = pe.client_x
+    s.drag_start_y = pe.client_y
+    s.drag_offset_x = pe.x
+    s.drag_offset_y = pe.y
+    s.drag_card_w = if pe.width > 40.0 { pe.width } else { 290.0 }
+    s.drag_client_x = pe.client_x
+    s.drag_client_y = pe.client_y
+    s.drag_active = false
+    s.drag_over_col = origin
+    s.drag_insert_idx = -1i32
+    s.drag_suppress_click = false
+    s.drag_suppress_card_id = .None
+    cmds.pointer_capture_sel("#card-${id}", pe.pointer_id, true)
+    let r_cols = s.drag_reqs.once(.DragCols)
+    cmds.measure_all(r_cols, ".column")
+    let r_cards = s.drag_reqs.once(.DragCards)
+    cmds.measure_all(r_cards, ".card")
+    false
+}
+
+priv fn card_pointer_move(mut s: State, value: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let id_opt = s.drag_card_id
+    let .Some(id) = id_opt else { return false }
+    let pe = web.PointerEvent.parse(value)
+    if pe.pointer_id != s.drag_pid { return false }
+    let dx = pe.client_x - s.drag_start_x
+    let dy = pe.client_y - s.drag_start_y
+    if !s.drag_active {
+        if dx * dx + dy * dy < 36.0 { return false }
+        s.drag_active = true
+    }
+    cmds.prevent_default()
+    s.drag_client_x = pe.client_x
+    s.drag_client_y = pe.client_y
+    let hit = hit_col_rect(s.drag_col_rects.clone(), pe.client_x, pe.client_y)
+    match hit {
+        .Some(r) => {
+            let raw = r.id.clone()
+            let slug = if raw.starts_with("col-") { raw[4u64..raw.len()].clone() } else { raw }
+            if !slug.is_empty() { s.drag_over_col = slug }
+        }
+        .None => ()
+    }
+    let target = s.drag_over_col.clone()
+    let other_ids = column_other_ids(s, target, id)
+    let count = 0i32
+    for i in 0..other_ids.len() {
+        let key = "card-${other_ids[i]}"
+        for j in 0..s.drag_card_rects.len() {
+            let r = s.drag_card_rects[j].clone()
+            if r.id == key {
+                if r.top + r.height * 0.5 < pe.client_y { count += 1i32 }
+            }
+        }
+    }
+    s.drag_insert_idx = count
+    true
+}
+
+priv fn card_pointer_up(mut s: State, value: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let id_opt = s.drag_card_id
+    let .Some(id) = id_opt else { return false }
+    let pe = web.PointerEvent.parse(value)
+    if pe.pointer_id != s.drag_pid { return false }
+    let pid = s.drag_pid
+    let was_active = s.drag_active
+    let target_col = s.drag_over_col.clone()
+    let insert_idx = s.drag_insert_idx
+    let origin_col = s.drag_origin_col.clone()
+    cmds.pointer_capture_sel("#card-${id}", pid, false)
+    clear_drag(mut s)
+    if !was_active {
+        s.drag_suppress_click = false
+        s.drag_suppress_card_id = .None
+        return on(mut s, .OpenCard(id), web.Event.empty(), mut cmds)
+    }
+    s.drag_suppress_click = true
+    s.drag_suppress_card_id = .Some(id)
+    let target = if target_col.is_empty() { origin_col.clone() } else { target_col.clone() }
+    let other_ids = column_other_ids(s, target.clone(), id)
+    let n = other_ids.len()
+    let pos0 = if insert_idx < 0i32 { 0u64 } else { insert_idx.to_u64() }
+    let pos = if pos0 > n { n } else { pos0 }
+    let orig_pos = column_pos_of(s, target.clone(), id)
+    if target == origin_col && orig_pos == pos {
+        return true
+    }
+    let new_rank = drag_rank_at(s, other_ids, pos)
+    let kind = column_kind_of(s, target.clone())
+    let prev_rank = snapshot_rank(s, id) ?? 0.0
+    let prev_kind = column_kind_of(s, origin_col.clone())
+    s.last_move = .Some(LastMove { card_id: id, prev_col_slug: origin_col.clone(), prev_col_kind: prev_kind })
+    s.rank_rollback = .Some(RankRollback { card_id: id, prev_rank })
+    set_local_column(mut s, id, target.clone(), kind)
+    set_local_rank(mut s, id, new_rank)
+    issue(mut s, mut cmds, .CardMove(id), post_move(id, MoveReqBody { column: target, rank: .Some(new_rank) }))
+    true
+}
+
+priv fn card_pointer_cancel(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let id_opt = s.drag_card_id
+    let .Some(id) = id_opt else { return false }
+    let pid = s.drag_pid
+    cmds.pointer_capture_sel("#card-${id}", pid, false)
+    clear_drag(mut s)
+    true
+}
+
+priv fn do_column_step(mut s: State, mut cmds: web.Cmds<Msg>, id: u64, delta: i32) -> bool {
+    let card_opt = snapshot_card(s, id)
+    let .Some(card) = card_opt else { return false }
+    let from_slug = card.column_slug.clone()
+    match s.snapshot {
+        .Some(snap) => {
+            let from_idx = -1i32
+            for i in 0..snap.columns.len() {
+                if snap.columns[i].slug == from_slug { from_idx = i.to_i32() }
+            }
+            if from_idx < 0i32 { return false }
+            let to_idx = from_idx + delta
+            if to_idx < 0i32 || to_idx.to_u64() >= snap.columns.len() { return false }
+            let target = snap.columns[to_idx.to_u64()].clone()
+            match find_col_ref(s, id) {
+                .Some(pr) => s.last_move = .Some(LastMove { card_id: id, prev_col_slug: pr.slug.clone(), prev_col_kind: pr.kind }),
+                .None => s.last_move = .Some(LastMove { card_id: id, prev_col_slug: from_slug.clone(), prev_col_kind: card.column_kind })
+            }
+            set_local_column(mut s, id, target.slug.clone(), target.kind)
+            issue(mut s, mut cmds, .CardMove(id), post_move(id, MoveReqBody { column: target.slug.clone() }))
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn card_key_down(mut s: State, value: str, id: u64, mut cmds: web.Cmds<Msg>) -> bool {
+    let ke = web.KeyEvent.parse(value)
+    if ke.composing { return false }
+    s.drag_suppress_click = false
+    s.drag_suppress_card_id = .None
+    let k = ke.key.clone()
+    if k == "ArrowUp" {
+        cmds.prevent_default()
+        return do_rank_move(mut s, mut cmds, id, true)
+    }
+    if k == "ArrowDown" {
+        cmds.prevent_default()
+        return do_rank_move(mut s, mut cmds, id, false)
+    }
+    let shift = (ke.mods & web.MOD_SHIFT) != 0u32
+    if (shift && k == "ArrowLeft") || k == "[" {
+        cmds.prevent_default()
+        return do_column_step(mut s, mut cmds, id, -1i32)
+    }
+    if (shift && k == "ArrowRight") || k == "]" {
+        cmds.prevent_default()
+        return do_column_step(mut s, mut cmds, id, 1i32)
+    }
+    if k == "Enter" || k == " " {
+        cmds.prevent_default()
+        return on(mut s, .OpenCard(id), web.Event.empty(), mut cmds)
+    }
+    false
+}
+
+// ── DOM events ───────────────────────────────────────────────────────────────
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .OpenCard(_) | .CardPointerDown(_) | .CardPointerUp | .CardPointerCancel => ()
+        _ => {
+            s.drag_suppress_click = false
+            s.drag_suppress_card_id = .None
+        }
+    }
+    match msg {
+        .LoginTokenInput => {
+            s.login_token = ev.value.clone()
+            true
+        }
+        .LoginSubmit => {
+            submit_login(mut s, mut cmds, ev.value.clone())
+            true
+        }
+        .Logout => {
+            issue(mut s, mut cmds, .AuthLogout, post_auth_logout())
+            true
+        }
+        .GoInbox => {
+            go_inbox(mut s, mut cmds)
+            true
+        }
+        .GoBoard(id) => open_board(mut s, mut cmds, id),
+        .ToggleSidebar => {
+            s.sidebar_collapsed = !s.sidebar_collapsed
+            let val = if s.sidebar_collapsed { "1" } else { "0" }
+            cmds.storage_set("sidebar_collapsed", val)
+            true
+        }
+        .ToggleDrawer => {
+            s.mobile_drawer_open = !s.mobile_drawer_open
+            true
+        }
+        .CloseDrawer => {
+            s.mobile_drawer_open = false
+            true
+        }
+        .ToggleMobileSwitcher => {
+            s.mobile_switcher_open = !s.mobile_switcher_open
+            true
+        }
+        .SetViewMode(m) => {
+            s.view_mode = m
+            true
+        }
+        .SearchInput => {
+            s.filters.search_q = ev.value.clone()
+            true
+        }
+        .ToggleNeedsHuman => {
+            s.filters.only_needs_human = !s.filters.only_needs_human
+            load_board(mut s, mut cmds)
+            true
+        }
+        .ToggleStarred => {
+            s.filters.only_starred = !s.filters.only_starred
+            true
+        }
+        .ToggleClaimed => {
+            s.filters.only_claimed = !s.filters.only_claimed
+            true
+        }
+        .ToggleIncludeDone => {
+            s.filters.include_done = !s.filters.include_done
+            load_board(mut s, mut cmds)
+            true
+        }
+        .TagPick => {
+            s.filters.filter_tag = ev.value.trim().clone()
+            load_board(mut s, mut cmds)
+            true
+        }
+        .ClearFilters => {
+            s.filters = Filters.new()
+            load_board(mut s, mut cmds)
+            true
+        }
+        .ToggleColumn(idx) => toggle_column(mut s, idx),
+        .Refresh => {
+            reload_view(mut s, mut cmds)
+            true
+        }
+        .UndoEvent(id) => {
+            issue(mut s, mut cmds, .Undo(id), post_undo_event(id))
+            true
+        }
+        .OpenRollback => {
+            s.modal = .Some(.Rollback(RollbackForm.new()))
+            true
+        }
+        .RollbackActorInput | .RollbackSinceInput | .RollbackDryRun => edit_rollback(mut s, msg, ev.value.clone()),
+        .RollbackSubmit => do_rollback_submit(mut s, mut cmds),
+        .OpenCard(id) => {
+            if s.drag_suppress_card_id == .Some(id) {
+                s.drag_suppress_card_id = .None
+                s.drag_suppress_click = false
+                return false
+            }
+            if s.dialog is .Some(d) && d.card_id == id {
+                return false
+            }
+            s.dialog = .Some(DialogState.new(id))
+            load_card(mut s, mut cmds, id)
+            cmds.push_state(card_path(id))
+            cmds.focus_sel_section("#dialog-title")
+            sync_title(mut s, mut cmds)
+            true
+        }
+        .CloseDialog => {
+            let last_id = match s.dialog {
+                .Some(d) => d.card_id
+                .None => 0u64
+            }
+            s.dialog = .None
+            cmds.push_state(current_path(s))
+            if last_id != 0u64 { cmds.focus_sel("#card-${last_id}") }
+            sync_title(mut s, mut cmds)
+            true
+        }
+        .EditStart => {
+            let d0 = take_dialog(mut s)
+            let d1: Option<DialogState> = match d0 {
+                .Some(d) => .Some(dialog_edit_start(move d))
+                .None => .None
+            }
+            let opened = d1 is .Some(_)
+            s.dialog = d1
+            if opened { cmds.focus_sel("#edit-title") }
+            true
+        }
+        .EditCancel => {
+            let d0 = take_dialog(mut s)
+            let d1: Option<DialogState> = match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.editing = false
+                    .Some(d2)
+                }
+                .None => .None
+            }
+            s.dialog = d1
+            true
+        }
+        .EditTitleInput | .EditBodyInput | .EditDueInput | .EditRankInput | .EditTagsInput => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    if msg == .EditTitleInput { d2.edit_title = ev.value.clone() }
+                    else if msg == .EditBodyInput { d2.edit_body = ev.value.clone() }
+                    else if msg == .EditDueInput { d2.edit_due = ev.value.clone() }
+                    else if msg == .EditTagsInput { d2.edit_tags = ev.value.clone() }
+                    else { d2.edit_rank = ev.value.clone() }
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .ClearEditDue => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.edit_due = ""
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .DialogSave => do_dialog_save(mut s, mut cmds),
+        .StepToggle(idx) => do_step_toggle(mut s, mut cmds, idx),
+        .StepDraftInput => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.step_draft = ev.value.clone()
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .StepAdd => do_step_add(mut s, mut cmds),
+        .CommentDraftInput => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.comment_draft = ev.value.clone()
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .CommentSubmit => do_comment_submit(mut s, mut cmds),
+        .ApprovePick(idx) => do_approve_pick(mut s, idx),
+        .ApproveNoteInput => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.approve_note = ev.value.clone()
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .ApproveSubmit => do_approve_submit(mut s, mut cmds),
+        .ApproveSubmitActive => do_approve_to(mut s, mut cmds, .Active),
+        .ApproveSubmitDone => do_approve_to(mut s, mut cmds, .Done),
+        .MovePick => do_move_pick(mut s, mut cmds, ev.value.clone()),
+        .ToggleMoveMenu => {
+            let d0 = take_dialog(mut s)
+            match d0 {
+                .Some(d) => {
+                    let d2 = d
+                    d2.move_menu_open = !d2.move_menu_open
+                    s.dialog = .Some(d2)
+                }
+                .None => s.dialog = .None
+            }
+            true
+        }
+        .ToggleStar(id) => {
+            let cur = known_starred(s, id)
+            s.star_rollback = .Some(StarRollback { card_id: id, prev: cur })
+            set_local_starred(mut s, id, !cur)
+            issue(mut s, mut cmds, .CardPatch(id), patch_card(id, patch_starred(!cur)))
+            true
+        }
+        .ForceRelease(id) => {
+            issue(mut s, mut cmds, .CardRelease(id), post_release(id))
+            true
+        }
+        .RequestDelete(id) => {
+            begin_delete(mut s, mut cmds, id)
+        }
+        .CardDone(id) => move_card_to_kind(mut s, mut cmds, id, .Done),
+        .CardNotNow(id) => move_card_to_kind(mut s, mut cmds, id, .Parked),
+        .CardReplied(id) => move_card_to_kind(mut s, mut cmds, id, .Replied),
+        .PlateCopy(id) => do_plate_copy(mut s, mut cmds, id),
+        .PlateDone(id) => move_card_to_kind(mut s, mut cmds, id, .Done),
+        .PlatePark(id) => move_card_to_kind(mut s, mut cmds, id, .Parked),
+        .PlateReply(id) => move_card_to_kind(mut s, mut cmds, id, .Replied),
+        .CopyBlock(idx) => do_copy_block(mut s, mut cmds, idx),
+        .OpenNewCard => {
+            s.mobile_switcher_open = false
+            if s.active_board_slug.is_empty() {
+                set_toast(mut s, mut cmds, .Error, "Open a board first.")
+                return true
+            }
+            let f = NewCardForm.new()
+            f.column = default_column_slug(s)
+            s.modal = .Some(.NewCard(f))
+            true
+        }
+        .NewCardTitleInput | .NewCardBodyInput | .NewCardColumnPick | .NewCardExternalKeyInput | .NewCardDueInput | .NewCardStarredToggle => edit_new_card(mut s, msg, ev.value.clone()),
+        .NewCardDuePreset(days) => do_new_card_due_preset(mut s, days),
+        .NewCardSubmit => do_new_card_submit(mut s, mut cmds),
+        .OpenNewBoard => {
+            s.mobile_switcher_open = false
+            s.modal = .Some(.NewBoard(NewBoardForm.new()))
+            true
+        }
+        .NewBoardSlugInput | .NewBoardTitleInput | .NewBoardPolicyPick => edit_new_board(mut s, msg, ev.value.clone()),
+        .NewBoardSubmit => do_new_board_submit(mut s, mut cmds),
+        .CloseModal => {
+            s.modal = .None
+            true
+        }
+        .DismissToast => {
+            s.toast = .None
+            s.plate_copied_id = .None
+            true
+        }
+        .Tidy => {
+            if s.active_board_slug.is_empty() {
+                set_toast(mut s, mut cmds, .Error, "Open a board first.")
+            } else {
+                issue(mut s, mut cmds, .Tidy, post_tidy(s.active_board_slug.clone()))
+            }
+            true
+        }
+        .InboxNoteInput(id) => {
+            let idx = inbox_draft_index(mut s, id)
+            s.inbox_drafts[idx].note = ev.value.clone()
+            true
+        }
+        .InboxOptionPick(id, opt) => {
+            let choice = match inbox_detail(s, id) {
+                .Some(det) => match det.card.human_prompt {
+                    .Some(p) => {
+                        let i = opt.to_u64()
+                        if i < p.options.len() { p.options[i].clone() } else { "" }
+                    }
+                    .None => ""
+                }
+                .None => ""
+            }
+            let idx = inbox_draft_index(mut s, id)
+            s.inbox_drafts[idx].choice = choice
+            true
+        }
+        .InboxApproveActive(id) => inbox_approve(mut s, mut cmds, id, .Active),
+        .InboxApproveDone(id) => inbox_approve(mut s, mut cmds, id, .Done),
+        .UndoLastMove => do_undo_last_move(mut s, mut cmds),
+        .CancelPendingDelete(seq) => {
+            match s.pending_delete {
+                .Some(pd) => {
+                    if pd.seq == seq {
+                        s.pending_delete = .None
+                        set_toast(mut s, mut cmds, .Ok, "Card restored.")
+                        true
+                    } else { false }
+                }
+                .None => false
+            }
+        }
+        .ToggleTheme => toggle_theme(mut s, mut cmds),
+        .CmdKOpen => {
+            s.modal = .Some(.CmdK)
+            s.cmdk_query = ""
+            s.cmdk_sel = 0u32
+            cmds.focus_sel("#cmdk-input")
+            true
+        }
+        .CmdKInput => {
+            s.cmdk_query = ev.value.clone()
+            s.cmdk_sel = 0u32
+            true
+        }
+        .CmdKNav(delta) => {
+            let n = cmdk_results(s).len().to_u32()
+            if n == 0u32 { return true }
+            let cur = s.cmdk_sel
+            let next = if delta >= 0i32 {
+                cur + delta.to_u32()
+            } else {
+                let back = (-delta).to_u32()
+                if cur >= back { cur - back } else { cur + n - (back % n) }
+            }
+            s.cmdk_sel = next % n
+            true
+        }
+        .CmdKRun(idx) => {
+            let results = cmdk_results(s)
+            let i = idx.to_u64()
+            if i < results.len() {
+                let run_msg = results[i].msg
+                let _ = run_cmdk(mut s, mut cmds, run_msg)
+            }
+            if s.modal is .Some(.CmdK) { s.modal = .None }
+            true
+        }
+        .ShortcutsOpen => {
+            s.modal = .Some(.Shortcuts)
+            true
+        }
+        .DepDraftInput => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.dep_draft = ev.value.clone()
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .DepAddSubmit => {
+            let d_id = dialog_card_id(s)
+            let bid = std.num.parse_u64(ev.value.trim().clone()) ?? 0u64
+            let draft = dialog_dep_draft(s)
+            let target = if bid > 0u64 { bid } else { std.num.parse_u64(draft) ?? 0u64 }
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.dep_draft = ""
+                s.dialog = .Some(d2)
+            }
+            do_dep_add(mut s, mut cmds, d_id, target, false)
+        }
+        .DepAdd(bid) => {
+            do_dep_add(mut s, mut cmds, dialog_card_id(s), bid, false)
+        }
+        .DepRemove(bid) => {
+            do_dep_add(mut s, mut cmds, dialog_card_id(s), bid, true)
+        }
+        .NewCardAssigneePick => edit_new_card(mut s, msg, ev.value.clone()),
+        .DialogSetAssignee(kind) => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.assignee_kind = kind
+                if !d2.editing && d2.card is .Some(det) && det.card.assignee_kind != kind {
+                    let det2 = det.clone()
+                    det2.card.assignee_kind = kind
+                    d2.card = .Some(det2)
+                    issue(mut s, mut cmds, .CardPatch(d2.card_id), patch_card(d2.card_id, patch_assignee(kind)))
+                }
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .ToggleDialogDeps => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.deps_open = !d2.deps_open
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .EditTagDraftInput => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.edit_tag_draft = ev.value.clone()
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .EditTagColorCycle => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.edit_tag_color = next_tag_color(d2.edit_tag_color.clone())
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .EditTagColorPick(idx) => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let d2 = d.clone()
+                d2.edit_tag_color = tag_color_at(idx)
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .EditTagAdd => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let name = d.edit_tag_draft.trim().clone()
+                if !name.is_empty() {
+                    let dup = false
+                    for i in 0..d.edit_tags_list.len() {
+                        if d.edit_tags_list[i].name == name { dup = true }
+                    }
+                    if !dup {
+                        let d2 = d.clone()
+                        d2.edit_tags_list.push(Tag { name: name.clone(), color: d2.edit_tag_color.clone() })
+                        d2.edit_tags = tags_to_csv(d2.edit_tags_list.clone())
+                        d2.edit_tag_draft = ""
+                        s.dialog = .Some(d2)
+                    }
+                }
+            }
+            true
+        }
+        .EditTagRemove(idx) => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let i = idx.to_u64()
+                if i < d.edit_tags_list.len() {
+                    let d2 = d.clone()
+                    let _ = d2.edit_tags_list.try_remove(i)
+                    d2.edit_tags = tags_to_csv(d2.edit_tags_list.clone())
+                    s.dialog = .Some(d2)
+                }
+            }
+            true
+        }
+        .EditDuePreset(preset) => {
+            let d_opt = s.dialog.clone()
+            if d_opt is .Some(d) {
+                let days: i32 = if preset == 1i32 { 1i32 } else if preset == 4i32 { 4i32 } else if preset < 0i32 { -1i32 } else { 0i32 }
+                let d2 = d.clone()
+                if days < 0i32 {
+                    d2.edit_due = ""
+                } else {
+                    d2.edit_due = due_preset_iso(s.now_ms.to_i64(), days.to_i64())
+                }
+                s.dialog = .Some(d2)
+            }
+            true
+        }
+        .QuickAddOpen(idx) => {
+            s.quick_add_col = .Some(idx)
+            s.quick_add_title = ""
+            cmds.focus_sel("#quick-add-input")
+            true
+        }
+        .QuickAddInput => {
+            s.quick_add_title = ev.value.clone()
+            true
+        }
+        .QuickAddSubmit => do_quick_add_submit(mut s, mut cmds),
+        .QuickAddCancel => {
+            s.quick_add_col = .None
+            s.quick_add_title = ""
+            true
+        }
+        .CardMoveUp(id) => do_rank_move(mut s, mut cmds, id, true),
+        .CardMoveDown(id) => do_rank_move(mut s, mut cmds, id, false),
+        .Noop => false,
+        .CardPointerDown(id) => card_pointer_down(mut s, ev.value.clone(), id, mut cmds),
+        .CardPointerMove => card_pointer_move(mut s, ev.value.clone(), mut cmds),
+        .CardPointerUp => card_pointer_up(mut s, ev.value.clone(), mut cmds),
+        .CardPointerCancel => card_pointer_cancel(mut s, mut cmds),
+        .CardKeyDown(id) => card_key_down(mut s, ev.value.clone(), id, mut cmds),
+    }
+}
+
+// ── reply handling ───────────────────────────────────────────────────────────
+
+priv fn finish_mutation(mut s: State, id: u64, tag: ReqTag, r: HttpReply, mut cmds: web.Cmds<Msg>) -> bool {
+    if ok(r) {
+        clear_rollbacks(mut s, id)
+        if tag == .CardDelete(id) {
+            match s.pending_delete {
+                .Some(pd) => if pd.card_id == id { s.pending_delete = .None }
+                .None => ()
+            }
+            if s.dialog is .Some(d) { if d.card_id == id { s.dialog = .None } }
+            reload_view(mut s, mut cmds)
+            return true
+        }
+        refresh_dialog(mut s, mut cmds, id)
+        reload_view(mut s, mut cmds)
+        return true
+    }
+    rollback_card_mutations(mut s, id)
+    if tag == .CardDelete(id) {
+        match s.pending_delete {
+            .Some(pd) => if pd.card_id == id { s.pending_delete = .None }
+            .None => ()
+        }
+    }
+    if is_conflict(r) {
+        set_toast(mut s, mut cmds, .Error, "Conflict: ${error_message(r)}")
+        refresh_dialog(mut s, mut cmds, id)
+        reload_view(mut s, mut cmds)
+        return true
+    }
+    set_toast(mut s, mut cmds, .Error, error_message(r))
+    refresh_dialog(mut s, mut cmds, id)
+    reload_view(mut s, mut cmds)
+    true
+}
+
+priv fn handle_reply(mut s: State, tag: ReqTag, r: HttpReply, mut cmds: web.Cmds<Msg>) -> bool {
+    // Any authenticated call that answers 401 drops the UI back to the lock screen.
+    if is_unauthorized(r) && tag != .AuthMe && tag != .AuthLogin {
+        s.auth = .Locked
+        s.actor = ""
+        s.error = "Session expired. Unlock again."
+        clear_drag(mut s)
+        s.drag_suppress_click = false
+        s.drag_suppress_card_id = .None
+        s.dialog = .None
+        s.loading = false
+        s.auto_timer_id = 0u32
+        s.clock_timer_id = 0u32
+        s.pending_delete = .None
+        s.last_move = .None
+        s.step_rollback = .None
+        s.star_rollback = .None
+        s.rank_rollback = .None
+        s.quick_add_col = .None
+        s.toast = .None
+        return true
+    }
+    match tag {
+        .AuthMe => finish_auth_me(mut s, r, mut cmds),
+        .AuthLogin => finish_auth_login(mut s, r, mut cmds),
+        .AuthLogout => {
+            s.auth = .Locked
+            s.actor = ""
+            s.login_token = ""
+            s.login_error = ""
+            s.inbox = .None
+            s.snapshot = .None
+            s.boards = []
+            s.board_events = []
+            clear_drag(mut s)
+            s.drag_suppress_click = false
+            s.drag_suppress_card_id = .None
+            s.dialog = .None
+            s.modal = .None
+            s.route = .Inbox
+            s.loading = false
+            s.auto_timer_id = 0u32
+            s.clock_timer_id = 0u32
+            s.pending_delete = .None
+            s.last_move = .None
+            s.step_rollback = .None
+            s.star_rollback = .None
+            s.rank_rollback = .None
+            s.quick_add_col = .None
+            s.toast = .None
+            true
+        }
+        .Inbox => {
+            s.loading = false
+            if !ok(r) {
+                s.error = error_message(r)
+                return true
+            }
+            match decode_body<InboxBriefing>(r.body) {
+                .Some(b) => {
+                    s.inbox = .Some(b.clone())
+                    s.error = ""
+                    s.inbox_details = []
+                    for i in 0..b.needs_human.len() {
+                        let cid = b.needs_human[i].id
+                        issue(mut s, mut cmds, .InboxCard(cid), get_card(cid))
+                    }
+                    for i in 0..b.morning_plate.len() {
+                        let cid = b.morning_plate[i].id
+                        issue(mut s, mut cmds, .InboxCard(cid), get_card(cid))
+                    }
+                    sync_title(mut s, mut cmds)
+                    if s.boards.len() > 0u64 { load_inbox_events(mut s, mut cmds) }
+                }
+                .None => { s.error = "Could not read the inbox reply." }
+            }
+            true
+        }
+        .InboxCard(id) => {
+            if ok(r) {
+                match decode_body<CardDetail>(r.body) {
+                    .Some(det) => {
+                        let _ = id
+                        upsert_inbox_detail(mut s, det)
+                    }
+                    .None => ()
+                }
+            }
+            true
+        }
+        .InboxEvents(id) => {
+            let _ = id
+            if ok(r) {
+                match decode_body<Vec<Event>>(r.body) {
+                    .Some(list) => merge_inbox_events(mut s, list)
+                    .None => ()
+                }
+            }
+            true
+        }
+        .Boards => {
+            if ok(r) {
+                match decode_body<Vec<BoardSummary>>(r.body) {
+                    .Some(list) => {
+                        s.boards = list
+                        s.boards_loaded = true
+                        if s.route == .Inbox { load_inbox_events(mut s, mut cmds) }
+                        apply_desired(mut s, mut cmds)
+                        sync_title(mut s, mut cmds)
+                    }
+                    .None => ()
+                }
+            }
+            true
+        }
+        .BoardCards => {
+            s.loading = false
+            if !ok(r) {
+                s.error = error_message(r)
+                return true
+            }
+            match decode_body<BoardSnapshot>(r.body) {
+                .Some(snap) => {
+                    if s.active_board_slug.is_empty() { s.active_board_slug = snap.board.slug.clone() }
+                    s.snapshot = .Some(snap)
+                    s.error = ""
+                }
+                .None => { s.error = "Could not read the board reply." }
+            }
+            true
+        }
+        .BoardEvents => {
+            if ok(r) {
+                match decode_body<Vec<Event>>(r.body) {
+                    .Some(list) => { s.board_events = list }
+                    .None => ()
+                }
+            }
+            true
+        }
+        .Card(id) => {
+            if ok(r) {
+                match decode_body<CardDetail>(r.body) {
+                    .Some(det) => {
+                        let d0 = take_dialog(mut s)
+                        match d0 {
+                            .Some(d) => {
+                                let d2 = d
+                                if d2.card_id == id {
+                                    d2.card = .Some(det)
+                                    d2.loading = false
+                                    d2.error = ""
+                                    d2.assignee_kind = match d2.card {
+                                        .Some(x) => x.card.assignee_kind
+                                        .None => .Any
+                                    }
+                                }
+                                s.dialog = .Some(d2)
+                                sync_title(mut s, mut cmds)
+                            }
+                            .None => s.dialog = .None
+                        }
+                    }
+                    .None => ()
+                }
+            } else {
+                let msg = error_message(r)
+                let d0 = take_dialog(mut s)
+                match d0 {
+                    .Some(d) => {
+                        let d2 = d
+                        d2.loading = false
+                        d2.error = msg
+                        s.dialog = .Some(d2)
+                    }
+                    .None => s.dialog = .None
+                }
+            }
+            true
+        }
+        .CopyCard(id) => {
+            if ok(r) {
+                match decode_body<CardDetail>(r.body) {
+                    .Some(det) => {
+                        cmds.clipboard_write(note_copy_text(det.card.body_md.clone()))
+                        s.plate_copied_id = .Some(id)
+                        set_toast(mut s, mut cmds, .Ok, "Copied note.")
+                    }
+                    .None => ()
+                }
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .CardPatch(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardDelete(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardMove(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardApprove(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardRelease(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardComment(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardDep(id) => finish_mutation(mut s, id, tag, r, mut cmds),
+        .CardUpsert => {
+            if ok(r) {
+                set_toast(mut s, mut cmds, .Ok, "Card saved.")
+                reload_view(mut s, mut cmds)
+            } else if is_conflict(r) {
+                set_toast(mut s, mut cmds, .Error, "Conflict: ${error_message(r)}")
+                reload_view(mut s, mut cmds)
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .EnsureBoard => {
+            if ok(r) {
+                load_boards(mut s, mut cmds)
+                let slug = s.pending_board_slug.clone()
+                s.pending_board_slug = ""
+                if !slug.is_empty() {
+                    s.active_board_slug = slug
+                    s.route = .Board
+                    s.dialog = .None
+                    s.snapshot = .None
+                    s.filters = Filters.new()
+                    load_board(mut s, mut cmds)
+                }
+                set_toast(mut s, mut cmds, .Ok, "Board saved.")
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .Tidy => {
+            if ok(r) {
+                set_toast(mut s, mut cmds, .Ok, "Board tidied.")
+                reload_view(mut s, mut cmds)
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .Undo(_id) => {
+            if ok(r) {
+                set_toast(mut s, mut cmds, .Ok, "Undid event.")
+                reload_view(mut s, mut cmds)
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .Rollback => {
+            if ok(r) {
+                set_toast(mut s, mut cmds, .Ok, "Rollback done.")
+                s.modal = .None
+                reload_view(mut s, mut cmds)
+            } else {
+                set_toast(mut s, mut cmds, .Error, error_message(r))
+            }
+            true
+        }
+        .Clock => false,
+        .Toast(_seq) => false,
+        .Storage => false,
+        .Keydown => false,
+        .AutoRefresh => false,
+        .ClockTick => false,
+        .PendingDelete(_seq) => false,
+        .ThemeStorage => false,
+        .ThemeMedia => false,
+        .Location => false,
+        .PopState => false,
+        .Visibility => false,
+    }
+}
+
+// ── host events (fetch replies, storage, keys, timers) ───────────────────────
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .FetchOk(id, reply) => {
+            let r = reply_of(reply)
+            let tag0 = s.pending_reqs.take(id)
+            let .Some(tag) = tag0 else { return false }
+            handle_reply(mut s, tag, r, mut cmds)
+        }
+        .FetchErr(id, why) => {
+            let tag0 = s.pending_reqs.take(id)
+            let .Some(tag) = tag0 else { return false }
+            s.loading = false
+            if tag == .AuthMe {
+                s.auth = .Locked
+                s.login_error = "Could not reach the server: ${why}"
+                return true
+            }
+            set_toast(mut s, mut cmds, .Error, "Network error: ${why}")
+            match tag {
+                .CardMove(cid) => {
+                    rollback_card_mutations(mut s, cid)
+                    refresh_dialog(mut s, mut cmds, cid)
+                    reload_view(mut s, mut cmds)
+                }
+                .CardPatch(cid) => {
+                    rollback_card_mutations(mut s, cid)
+                    refresh_dialog(mut s, mut cmds, cid)
+                    reload_view(mut s, mut cmds)
+                }
+                .CardDelete(cid) => {
+                    rollback_card_mutations(mut s, cid)
+                    match s.pending_delete {
+                        .Some(pd) => if pd.card_id == cid { s.pending_delete = .None }
+                        .None => ()
+                    }
+                    refresh_dialog(mut s, mut cmds, cid)
+                    reload_view(mut s, mut cmds)
+                }
+                .CardApprove(cid) => {
+                    rollback_card_mutations(mut s, cid)
+                    refresh_dialog(mut s, mut cmds, cid)
+                    reload_view(mut s, mut cmds)
+                    load_inbox(mut s, mut cmds)
+                }
+                _ => ()
+            }
+            true
+        }
+        .Storage(id, value) => {
+            match s.pending_reqs.take(id) {
+                .Some(.Storage) => {
+                    s.sidebar_collapsed = value == "1" || value == "true"
+                    true
+                }
+                .Some(.ThemeStorage) => {
+                    let v = value.trim().clone()
+                    if v == "dark" || v == "light" {
+                        s.theme_overridden = true
+                        s.theme = if v == "light" { .Light } else { .Dark }
+                        cmds.set_doc_attr("data-theme", theme_wire(s.theme))
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+        }
+        .Media(id, matches) => {
+            match s.pending_reqs.take(id) {
+                .Some(.ThemeMedia) => {
+                    if !s.theme_overridden {
+                        s.theme = if matches { .Dark } else { .Light }
+                        cmds.set_doc_attr("data-theme", theme_wire(s.theme))
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+        }
+        .Visibility(visible) => {
+            let was = s.tab_visible
+            s.tab_visible = visible
+            if visible && !was && s.auth == .Authed && can_auto_refresh(s) {
+                reload_view(mut s, mut cmds)
+                let cid = s.pending_reqs.once(.Clock)
+                cmds.clock(cid)
+                return true
+            }
+            was != visible
+        }
+        .PopState(path) => {
+            if s.location_req_id != 0u32 {
+                match s.pending_reqs.take(s.location_req_id) {
+                    .Some(.Location) => { s.location_req_id = 0u32 }
+                    _ => ()
+                }
+            }
+            s.desired_route = .Some(parse_path_route(path))
+            apply_desired(mut s, mut cmds)
+            true
+        }
+        .WindowKey(id, key) => {
+            match s.pending_reqs.get(id) {
+                .Some(.Keydown) => handle_key(mut s, key, mut cmds)
+                _ => false
+            }
+        }
+        .Timeout(id) => {
+            match s.pending_reqs.take(id) {
+                .Some(.Toast(seq)) => {
+                    if seq == s.toast_seq {
+                        s.toast = .None
+                        s.plate_copied_id = .None
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .Some(.PendingDelete(seq)) => {
+                    if s.auth != .Authed {
+                        s.pending_delete = .None
+                        return true
+                    }
+                    match s.pending_delete {
+                        .Some(pd) => {
+                            if pd.seq == seq {
+                                issue(mut s, mut cmds, .CardDelete(pd.card_id), delete_card(pd.card_id))
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .None => false
+                    }
+                }
+                .Some(.AutoRefresh) => {
+                    if id != s.auto_timer_id { return false }
+                    if s.auth != .Authed { return false }
+                    let next = s.pending_reqs.once(.AutoRefresh)
+                    s.auto_timer_id = next
+                    cmds.timeout(next, 15_000u32)
+                    if can_auto_refresh(s) {
+                        reload_view(mut s, mut cmds)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .Some(.ClockTick) => {
+                    if id != s.clock_timer_id { return false }
+                    if s.auth != .Authed { return false }
+                    let cid = s.pending_reqs.once(.Clock)
+                    cmds.clock(cid)
+                    let next = s.pending_reqs.once(.ClockTick)
+                    s.clock_timer_id = next
+                    cmds.timeout(next, 10_000u32)
+                    false
+                }
+                _ => false
+            }
+        }
+        .MeasureAll(id, payload) => {
+            let tag0 = s.drag_reqs.take(id)
+            let .Some(tag) = tag0 else { return false }
+            if s.drag_card_id is .None { return false }
+            let rects = parse_measure_rects(payload)
+            match tag {
+                .DragCols => {
+                    s.drag_col_rects = rects
+                    true
+                }
+                .DragCards => {
+                    s.drag_card_rects = rects
+                    true
+                }
+            }
+        }
+        .Clock(id, c) => {
+            match s.pending_reqs.take(id) {
+                .Some(.Clock) => {
+                    let prev = s.now_ms
+                    s.now_ms = c.epoch_ms
+                    s.now_ms != prev
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+// ── keyboard shortcuts ───────────────────────────────────────────────────────
+
+priv fn key_is(k: str, lower: str) -> bool {
+    if k == lower { return true }
+    std.text.eq_ignore_ascii_case(k, lower)
+}
+
+priv fn handle_key(mut s: State, key: web.KeyEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if key.composing { return false }
+    let k = key.key.clone()
+    let cmd_mod = (key.mods & (web.MOD_CTRL | web.MOD_META)) != 0u32
+    if s.mobile_switcher_open && k == "Escape" {
+        s.mobile_switcher_open = false
+        return true
+    }
+    // Cmd/Ctrl+K toggles the command palette from anywhere.
+    if cmd_mod && key_is(k, "k") {
+        if s.modal is .Some(.CmdK) {
+            s.modal = .None
+            return true
+        }
+        return on(mut s, .CmdKOpen, web.Event.empty(), mut cmds)
+    }
+    if s.modal is .Some(.CmdK) {
+        if k == "Escape" { s.modal = .None; return true }
+        if k == "ArrowDown" { return on(mut s, .CmdKNav(1i32), web.Event.empty(), mut cmds) }
+        if k == "ArrowUp" { return on(mut s, .CmdKNav(-1i32), web.Event.empty(), mut cmds) }
+        if k == "Enter" { return on(mut s, .CmdKRun(s.cmdk_sel), web.Event.empty(), mut cmds) }
+        return false
+    }
+    // Ctrl/Cmd+Enter saves an edit or New Card form even when focus left an input.
+    if key.key == "Enter" && cmd_mod {
+        if s.dialog is .Some(d) && d.editing {
+            return on(mut s, .DialogSave, web.Event.empty(), mut cmds)
+        }
+        if s.modal is .Some(.NewCard(_)) {
+            return on(mut s, .NewCardSubmit, web.Event.empty(), mut cmds)
+        }
+    }
+    if key.in_editable || key.in_control {
+        return false
+    }
+    if s.modal is .Some(_) {
+        if k == "Escape" {
+            s.modal = .None
+            return true
+        }
+        return false
+    }
+    if k == "?" { return on(mut s, .ShortcutsOpen, web.Event.empty(), mut cmds) }
+    if key_is(k, "t") { return on(mut s, .ToggleTheme, web.Event.empty(), mut cmds) }
+    let open_id = match s.dialog {
+        .Some(d) => d.card_id
+        .None => 0u64
+    }
+    if open_id != 0u64 {
+        if k == "Escape" { return on(mut s, .CloseDialog, web.Event.empty(), mut cmds) }
+        if key_is(k, "e") { return on(mut s, .EditStart, web.Event.empty(), mut cmds) }
+        if key_is(k, "d") { return on(mut s, .CardDone(open_id), web.Event.empty(), mut cmds) }
+        if key_is(k, "n") { return on(mut s, .CardNotNow(open_id), web.Event.empty(), mut cmds) }
+        if key_is(k, "r") { return on(mut s, .CardReplied(open_id), web.Event.empty(), mut cmds) }
+        if key_is(k, "g") {
+            return on(mut s, .ToggleStar(open_id), web.Event.empty(), mut cmds)
+        }
+        return false
+    }
+    if key_is(k, "i") { return on(mut s, .GoInbox, web.Event.empty(), mut cmds) }
+    if key_is(k, "r") { return on(mut s, .Refresh, web.Event.empty(), mut cmds) }
+    if key_is(k, "c") { return on(mut s, .OpenNewCard, web.Event.empty(), mut cmds) }
+    if key_is(k, "b") { return on(mut s, .SetViewMode(.Kanban), web.Event.empty(), mut cmds) }
+    if key_is(k, "l") { return on(mut s, .SetViewMode(.List), web.Event.empty(), mut cmds) }
+    if k == "/" || key_is(k, "k") {
+        cmds.focus_sel("#search")
+        return false
+    }
+    if k == "Escape" {
+        let had_filters = !s.filters.search_q.is_empty() || s.filters.only_needs_human || s.filters.only_starred || s.filters.only_claimed || s.filters.include_done || !s.filters.filter_tag.is_empty() || s.filters.collapsed_cols.len() > 0u64
+        let was_board = s.route == .Board
+        s.filters = Filters.new()
+        if was_board && had_filters {
+            load_board(mut s, mut cmds)
+        }
+        return true
+    }
+    if k.len() == 1u64 {
+        let b = k.byte(0u64)
+        if b >= '1' && b <= '9' {
+            let idx = (b - '1').to_u64()
+            if idx < s.boards.len() {
+                let id = s.boards[idx].board.id
+                return on(mut s, .GoBoard(id), web.Event.empty(), mut cmds)
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,547 @@
+namespace todo.app
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn read_stdin_all() -> str needs { std.sys.Stdio } fails { todo.core.Validation } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => fail todo.core.Validation { message: "cannot read stdin", hint: "Check standard input" }
+        }
+        if n == 0 { break }
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail todo.core.Validation { message: "stdin is not valid UTF-8", hint: "" }
+    }
+}
+
+pub fn read_body(p: Parsed) -> Result<Option<str>, todo.core.Validation> needs { std.sys.Fs, std.sys.Stdio } {
+    match p.value("--body-file") {
+        .Some(path) => {
+            if path == "-" {
+                let text = try {
+                    read_stdin_all()?
+                } catch {
+                    todo.core.Validation { message, hint } => return Result.Err(todo.core.Validation { message: message.clone(), hint: hint.clone() })
+                }
+                return Result.Ok(.Some(text))
+            }
+            try {
+                Result.Ok(.Some(std.sys.Fs.read_text(path)?))
+            } catch {
+                _ => Result.Err(todo.core.Validation { message: "cannot read --body-file '${path}'", hint: "Check the file path and permissions" })
+            }
+        }
+        .None => match p.value("--body") {
+            .Some(b) => Result.Ok(.Some(b)),
+            .None => Result.Ok(.None)
+        }
+    }
+}
+
+pub fn due_value(ctx: Ctx, expr: str) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let offset = tz_offset_minutes(ctx.tz)
+    try {
+        .Some(todo.core.resolve_due(expr, now, offset, 18)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn since_iso_value(s: str) -> str needs { std.sys.Clock } fails { todo.core.Validation } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if s.contains("T") { return s.clone() }
+    let secs = try {
+        todo.core.parse_duration_secs(s)?
+    } catch {
+        todo.core.Validation { message, hint } => fail todo.core.Validation { message: message.clone(), hint: hint.clone() }
+    }
+    todo.store.format_utc(now - secs.to_i64())
+}
+
+pub fn parse_caps(csv: str) -> u64 {
+    let caps: u64 = 0
+    for raw in csv.split(",") {
+        let name = raw.trim()
+        if name == "read" { caps |= todo.core.CAP_READ }
+        else if name == "write" { caps |= todo.core.CAP_WRITE }
+        else if name == "move" { caps |= todo.core.CAP_MOVE }
+        else if name == "claim" { caps |= todo.core.CAP_CLAIM }
+        else if name == "comment" { caps |= todo.core.CAP_COMMENT }
+        else if name == "delete" { caps |= todo.core.CAP_DELETE }
+        else if name == "admin" { caps |= todo.core.CAP_ADMIN }
+    }
+    caps
+}
+
+pub fn boards_json_string(s: str) -> str {
+    let t = s.trim()
+    if t == "*" || t == "" { return "\"*\"".clone() }
+    let list: Vec<str> = []
+    for part in t.split(",") {
+        let v = part.trim()
+        if !v.is_empty() { list.push(v.clone()) }
+    }
+    std.json.encode(list)
+}
+
+pub fn cmd_board(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo board ls|show|ensure|tidy", "")) }
+    let sub = ctx.p.pos[1]
+    if sub == "ls" {
+        let resp = exec(ctx, .ListBoards)
+        return print_resp(ctx, resp)
+    }
+    if sub == "show" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo board show <slug>", "")) }
+        let q = todo.core.CardQuery { include_done: true, full: true }
+        let resp = exec(ctx, .BoardCards { slug: ctx.p.pos[2].clone(), q })
+        return print_resp(ctx, resp)
+    }
+    if sub == "tidy" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo board tidy <slug> --older-than 14d", "")) }
+        let older = ctx.p.value("--older-than") ?? "14d"
+        let secs = try {
+            todo.core.parse_duration_secs(older)?
+        } catch {
+            todo.core.Validation { .. } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --older-than duration", "Use 14d"))
+        }
+        let resp = exec(ctx, .TidyBoard { slug: ctx.p.pos[2].clone(), older_than_secs: secs })
+        return print_resp(ctx, resp)
+    }
+    if sub == "ensure" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo board ensure <slug> --title T --col slug:Title:kind[:default]", "")) }
+        let slug = ctx.p.pos[2].clone()
+        let title = ctx.p.value("--title") ?? slug.clone()
+        let policy = todo.core.parse_board_policy(ctx.p.value("--policy") ?? "default")
+        let wip: Option<u64> = match ctx.p.value("--wip-limit") {
+            .Some(v) => parse_u64_opt(v)
+            .None => Option.None
+        }
+        let human_only = ctx.p.values("--human-only-col")
+        let cols: Vec<todo.core.ColumnSpec> = []
+        for spec in ctx.p.values("--col") {
+            let parts = spec.split(":")
+            if parts.len() < 3 {
+                return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "bad --col '${spec}'", "Use slug:Title:kind[:default]"))
+            }
+            let is_default = parts.len() > 3 && parts[3] == "default"
+            cols.push(todo.core.ColumnSpec {
+                slug: parts[0].clone()
+                title: parts[1].clone()
+                kind: todo.core.parse_column_kind(parts[2])
+                is_default
+            })
+        }
+        let board_spec = todo.core.BoardSpec {
+            slug
+            title
+            policy
+            wip_limit: wip
+            human_only_cols: human_only
+            columns: cols
+        }
+        let resp = exec(ctx, .EnsureBoard { spec: board_spec })
+        return print_resp(ctx, resp)
+    }
+    print_resp(ctx, todo.transport.rpc_err(0, .Validation, "unknown board subcommand '${sub}'", ""))
+}
+
+pub fn cmd_card(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card ls|show|upsert|patch|move|done|park|reply|handoff|dep|comment|delete", "")) }
+    let sub = ctx.p.pos[1]
+    if sub == "ls" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card ls <board>", "")) }
+        let board = ctx.p.pos[2].clone()
+        let cq = todo.core.CardQuery {
+            column: ctx.p.value("--column")
+            tag: ctx.p.value("--tag")
+            q: match ctx.p.value("-q") { .Some(v) => Option.Some(v), .None => ctx.p.value("--q") }
+            unclaimed_only: ctx.p.has("--unclaimed")
+            needs_human: ctx.p.has("--needs-human")
+            include_done: ctx.p.has("--include-done")
+            full: ctx.p.has("--full")
+        }
+        let resp = exec(ctx, .BoardCards { slug: board, q: cq })
+        if !ctx.p.has("--full") || !resp.ok {
+            return print_resp(ctx, resp)
+        }
+        let snap = decode_payload<todo.core.BoardSnapshot>(resp)
+        match snap {
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad board snapshot response", "")),
+            .Some(s) => {
+                let details: Vec<todo.core.CardDetail> = []
+                let ok: bool = true
+                let last_err = todo.core.RpcResp { proto_ver: 1, req_id: 0, ok: true, payload_json: "[]", error: .None }
+                for c in s.cards {
+                    let r = exec(ctx, .GetCard { id: c.id })
+                    if !r.ok {
+                        return print_resp(ctx, r)
+                    }
+                    match decode_payload<todo.core.CardDetail>(r) {
+                        .Some(d) => details.push(d)
+                        .None => {
+                            return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad card detail response", ""))
+                        }
+                    }
+                }
+                let _ = ok
+                let _ = last_err
+                print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(details)))
+            }
+        }
+        return 0
+    }
+    if sub == "show" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card show <id>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let resp = exec(ctx, .GetCard { id })
+        if !resp.ok { return print_resp(ctx, resp) }
+        let block_idx: Option<u64> = match ctx.p.value("--copy-block") {
+            .Some(v) => match parse_u64_opt(v) { .Some(n) => Option.Some(n), .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --copy-block", "")) }
+            .None => Option.None
+        }
+        if block_idx is .Some(idx) {
+            match decode_payload<todo.core.CardDetail>(resp) {
+                .Some(detail) => match todo.core.extract_code_block(detail.card.body_md, idx) {
+                    .Some(block) => { write_stdout("${block}\n"); return 0 }
+                    .None => return print_resp(ctx, todo.transport.rpc_err(0, .NotFound, "code block ${idx} not found", ""))
+                }
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad card response", ""))
+            }
+        }
+        return print_resp(ctx, resp)
+    }
+    if sub == "upsert" {
+        if ctx.p.pos.len() < 4 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card upsert <board> <key> --title T", "")) }
+        let board = ctx.p.pos[2].clone()
+        let key = ctx.p.pos[3].clone()
+        let title = ctx.p.value("--title") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--title is required", ""))
+        let body = match read_body(ctx.p) {
+            .Ok { value } => match value {
+                .Some(b) => b
+                .None => ""
+            }
+            .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+        }
+        let step_texts = ctx.p.values("--step")
+        if !step_texts.is_empty() {
+            body = todo.core.append_steps(body, step_texts)
+        }
+        let steps = todo.core.parse_steps(body)
+        let tags: Vec<todo.core.Tag> = []
+        for raw in ctx.p.values("--tag") {
+            let parts = raw.split(":")
+            if parts.len() > 1 {
+                tags.push(todo.core.Tag { name: parts[0].clone(), color: parts[1].clone() })
+            } else {
+                tags.push(todo.core.Tag { name: raw.clone(), color: "" })
+            }
+        }
+        let due: Option<str> = match ctx.p.value("--due") {
+            .Some(e) => match due_value(ctx, e) {
+                .Some(d) => Option.Some(d)
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --due expression", "Use today, tomorrow, +4d, YYYY-MM-DD, or RFC 3339"))
+            }
+            .None => Option.None
+        }
+        let rank: Option<f64> = match ctx.p.value("--rank") {
+            .Some(v) => parse_f64_opt(v)
+            .None => Option.None
+        }
+        let draft = todo.core.CardDraft {
+            title
+            column: ctx.p.value("--column")
+            rank
+            body_md: body
+            steps
+            tags
+            meta_json: ctx.p.value("--meta") ?? "{}"
+            due_at: due
+            starred: ctx.p.has("--star")
+            assignee_kind: todo.core.parse_assignee(ctx.p.value("--assignee") ?? "any")
+            expect_version: match ctx.p.value("--expect-version") { .Some(v) => parse_u64_opt(v), .None => Option.None }
+        }
+        let resp = exec(ctx, .UpsertByKey { slug: board, key, draft, idem: ctx.p.value("--idempotency-key") })
+        return print_resp(ctx, resp)
+    }
+    if sub == "patch" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card patch <id>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let due_opt: todo.core.PatchOpt<str> = if ctx.p.has("--clear-due") {
+            .Clear
+        } else {
+            match ctx.p.value("--due") {
+                .Some(e) => match due_value(ctx, e) {
+                    .Some(d) => .Set { value: d }
+                    .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --due expression", ""))
+                }
+                .None => .Keep
+            }
+        }
+        let starred: Option<bool> = if ctx.p.has("--star") { .Some(true) }
+            else if ctx.p.has("--unstar") || ctx.p.has("--no-star") { .Some(false) }
+            else { .None }
+        let body_opt = match read_body(ctx.p) {
+            .Ok { value } => value
+            .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+        }
+        let expect: Option<u64> = match ctx.p.value("--expect-version") {
+            .Some(v) => parse_u64_opt(v)
+            .None => Option.None
+        }
+        let rank: Option<f64> = match ctx.p.value("--rank") { .Some(v) => parse_f64_opt(v), .None => Option.None }
+        let patch = todo.core.CardPatch {
+            expect_version: expect
+            idempotency_key: ctx.p.value("--idempotency-key")
+            reason: ctx.p.value("--reason") ?? ""
+            title: ctx.p.value("--title")
+            body_md: body_opt
+            steps: Option.None
+            tags: Option.None
+            meta_json: ctx.p.value("--meta")
+            starred
+            due_at: due_opt
+            rank
+            assignee_kind: Option.None
+        }
+        let adds = ctx.p.values("--step-add")
+        let dones = ctx.p.values("--step-done")
+        if !adds.is_empty() || !dones.is_empty() {
+            let cur = exec(ctx, .GetCard { id })
+            if !cur.ok { return print_resp(ctx, cur) }
+            let detail = match decode_payload<todo.core.CardDetail>(cur) {
+                .Some(d) => d
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad card response", ""))
+            }
+            let steps = detail.card.steps.clone()
+            for t in adds {
+                let clean = todo.core.single_line(t)
+                if !clean.trim().is_empty() {
+                    steps.push(todo.core.Step { id: "s${steps.len() + 1}", text: clean, done: false })
+                }
+            }
+            for sid in dones {
+                for i in 0..steps.len() {
+                    if steps[i].id == sid { steps[i].done = true }
+                }
+            }
+            patch.steps = Option.Some(steps)
+        }
+        let resp = exec(ctx, .PatchCard { id, patch })
+        return print_resp(ctx, resp)
+    }
+    if sub == "move" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card move <id> --to <column>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let column = ctx.p.value("--to") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--to is required", ""))
+        let dest = todo.core.MoveReq {
+            column
+            rank: match ctx.p.value("--rank") { .Some(v) => parse_f64_opt(v), .None => Option.None }
+            expect_version: match ctx.p.value("--expect-version") { .Some(v) => parse_u64_opt(v), .None => Option.None<u64> }
+            reason: ctx.p.value("--reason") ?? ""
+            idempotency_key: ctx.p.value("--idempotency-key")
+        }
+        return print_resp(ctx, exec(ctx, .MoveCard { id, dest }))
+    }
+    if sub == "done" || sub == "park" || sub == "reply" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card ${sub} <id>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let who = exec(ctx, .WhoAmI)
+        if !who.ok { return print_resp(ctx, who) }
+        match decode_payload<todo.core.AuthStamp>(who) {
+            .Some(st) => if !st.is_human {
+                return print_resp(ctx, todo.transport.rpc_err(0, .PolicyDenied, "card ${sub} is human-only", "Ask Marvin to run this command"))
+            }
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad whoami response", ""))
+        }
+        let card_resp = exec(ctx, .GetCard { id })
+        if !card_resp.ok { return print_resp(ctx, card_resp) }
+        let detail = match decode_payload<todo.core.CardDetail>(card_resp) {
+            .Some(d) => d
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad card response", ""))
+        }
+        let snap_resp = exec(ctx, .BoardCards { slug: detail.board_slug.clone(), q: todo.core.CardQuery { include_done: true } })
+        if !snap_resp.ok { return print_resp(ctx, snap_resp) }
+        let snap = match decode_payload<todo.core.BoardSnapshot>(snap_resp) {
+            .Some(s) => s
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad board response", ""))
+        }
+        let want_kind = if sub == "done" { todo.core.ColumnKind.Done }
+            else if sub == "park" { todo.core.ColumnKind.Parked }
+            else { todo.core.ColumnKind.Replied }
+        let target_col: Option<str> = .None
+        for c in snap.columns {
+            if c.kind == want_kind {
+                target_col = .Some(c.slug.clone())
+                break
+            }
+        }
+        let col = match target_col {
+            .Some(c) => c
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .NotFound, "board has no matching '${sub}' column", ""))
+        }
+        let dest = todo.core.MoveReq { column: col, rank: .None, expect_version: .None, reason: "", idempotency_key: .None }
+        return print_resp(ctx, exec(ctx, .MoveCard { id, dest }))
+    }
+    if sub == "handoff" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card handoff <id> --ask ...", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let ask = ctx.p.value("--ask") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--ask is required", ""))
+        let options: Vec<str> = []
+        if ctx.p.value("--options") is .Some(raw) {
+            for o in raw.split("|") { options.push(o.trim().clone()) }
+        }
+        let artifacts = ctx.p.values("--artifact")
+        let req = todo.core.HandoffReq {
+            expect_version: match ctx.p.value("--expect-version") { .Some(v) => parse_u64_opt(v), .None => Option.None<u64> }
+            ask
+            kind: ctx.p.value("--kind") ?? "decision"
+            options
+            artifacts
+            to_column: ctx.p.value("--to")
+        }
+        return print_resp(ctx, exec(ctx, .Handoff { id, req }))
+    }
+    if sub == "dep" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card dep <id> --blocked-by <other> | --unblock <other>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        if ctx.p.value("--blocked-by") is .Some(other_raw) {
+            let other = parse_u64_opt(other_raw) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid blocked-by id", ""))
+            return print_resp(ctx, exec(ctx, .SetDep { card_id: id, blocked_by: other, remove: false }))
+        }
+        if ctx.p.value("--unblock") is .Some(other_raw) {
+            let other = parse_u64_opt(other_raw) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid unblock id", ""))
+            return print_resp(ctx, exec(ctx, .SetDep { card_id: id, blocked_by: other, remove: true }))
+        }
+        return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "provide --blocked-by or --unblock", ""))
+    }
+    if sub == "comment" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card comment <id> --body ...", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        let body = match read_body(ctx.p) {
+            .Ok { value } => match value {
+                .Some(b) => b
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "comment body is required", "")),
+            }
+            .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+        }
+        let req = todo.core.CommentReq {
+            body_md: body
+            kind: todo.core.parse_comment_kind(ctx.p.value("--kind") ?? "note")
+            idempotency_key: ctx.p.value("--idempotency-key")
+        }
+        return print_resp(ctx, exec(ctx, .AddComment { id, req }))
+    }
+    if sub == "delete" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo card delete <id>", "")) }
+        let id = parse_u64_opt(ctx.p.pos[2]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+        return print_resp(ctx, exec(ctx, .DeleteCard { id, purge: ctx.p.has("--purge"), reason: ctx.p.value("--reason") ?? "" }))
+    }
+    print_resp(ctx, todo.transport.rpc_err(0, .Validation, "unknown card subcommand '${sub}'", ""))
+}
+
+pub fn cmd_events(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo events <board>", "")) }
+    let board = ctx.p.pos[1].clone()
+    let since_id = match ctx.p.value("--since-id") { .Some(v) => parse_u64_opt(v) ?? 0, .None => 0 }
+    let limit = match ctx.p.value("--limit") { .Some(v) => parse_u64_opt(v) ?? 100, .None => 100 }
+    let wait_secs = match ctx.p.value("--wait") {
+        .Some(v) => try { todo.core.parse_duration_secs(v)? } catch {
+            todo.core.Validation { message, hint } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, message.clone(), hint.clone())),
+        }
+        .None => 0
+    }
+    return print_resp(ctx, exec(ctx, .EventsSince { slug: board, since_id, limit, wait_secs }))
+}
+
+pub fn cmd_inbox(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let since: Option<str> = match ctx.p.value("--since") {
+        .Some(s) => Option.Some(try { since_iso_value(s)? } catch {
+            todo.core.Validation { message, hint } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, message.clone(), hint.clone())),
+        })
+        .None => Option.None
+    }
+    return print_resp(ctx, exec(ctx, .HumanInbox { since_iso: since }))
+}
+
+pub fn cmd_approve(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo approve <id>", "")) }
+    let id = parse_u64_opt(ctx.p.pos[1]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+    let req = todo.core.ApproveReq {
+        note: ctx.p.value("--note") ?? ""
+        choice: ctx.p.value("--choice") ?? ""
+        to_col: ctx.p.value("--to")
+        expect_version: Option.None
+    }
+    return print_resp(ctx, exec(ctx, .Approve { id, req }))
+}
+
+pub fn cmd_undo(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo undo <event_id>", "")) }
+    let id = parse_u64_opt(ctx.p.pos[1]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid event id", ""))
+    return print_resp(ctx, exec(ctx, .UndoEvent { event_id: id }))
+}
+
+pub fn cmd_rollback(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let actor = ctx.p.value("--actor") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--actor is required", ""))
+    let since = ctx.p.value("--since") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--since is required", ""))
+    let since_iso = try { since_iso_value(since)? } catch {
+        todo.core.Validation { message, hint } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, message.clone(), hint.clone())),
+    }
+    return print_resp(ctx, exec(ctx, .RollbackActor { target_actor: actor, since_iso, dry_run: ctx.p.has("--dry-run") }))
+}
+
+pub fn cmd_next(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let board = ctx.p.value("--board") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--board is required", ""))
+    let ttl = match ctx.p.value("--claim") { .Some(v) => parse_u64_opt(v) ?? 600, .None => 600 }
+    let req = todo.core.ClaimNextReq {
+        column: ctx.p.value("--column")
+        ttl_secs: ttl
+        run_id: ctx.p.value("--run-id")
+        auto_start: !ctx.p.has("--no-auto-start")
+    }
+    return print_resp(ctx, exec(ctx, .ClaimNext { board, req }))
+}
+
+pub fn cmd_claim_ctl(ctx: Ctx, sub: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo ${sub} <id> [--ttl 600]", "")) }
+    let id = parse_u64_opt(ctx.p.pos[1]) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid card id", ""))
+    if sub == "claim" {
+        let ttl = match ctx.p.value("--ttl") { .Some(v) => parse_u64_opt(v) ?? 600, .None => 600 }
+        let req = todo.core.ClaimReq { ttl_secs: ttl, run_id: ctx.p.value("--run-id") }
+        return print_resp(ctx, exec(ctx, .ClaimCard { id, req }))
+    }
+    if sub == "renew" {
+        let ttl = match ctx.p.value("--ttl") { .Some(v) => parse_u64_opt(v) ?? 600, .None => 600 }
+        return print_resp(ctx, exec(ctx, .RenewClaim { id, ttl_secs: ttl }))
+    }
+    return print_resp(ctx, exec(ctx, .ReleaseClaim { id }))
+}

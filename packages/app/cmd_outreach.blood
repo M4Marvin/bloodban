@@ -1,0 +1,322 @@
+namespace todo.app
+
+@derive(std.Json)
+pub struct OutreachItem {
+    pub external_id: str
+    pub title: str
+    pub bucket: Option<str> = .None
+    pub body: str = ""
+    pub steps: Vec<str> = []
+    pub labels: Vec<str> = []
+    pub due: Option<str> = .None
+    pub star: bool = false
+    pub rank: Option<f64> = .None
+    pub meta: Option<std.json.Value> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct BatchOutcome {
+    pub external_id: str
+    pub task_id: u64
+    pub action: str
+    pub bucket: str
+}
+
+@derive(Eq, std.Json)
+pub struct SyncCard {
+    pub id: u64
+    pub title: str
+    pub done: bool
+    pub bucket_title: str
+    pub labels: Vec<str>
+    pub updated: str
+    pub is_orphaned: bool
+}
+
+@derive(Eq, std.Json)
+pub struct ColumnCount {
+    pub column: str
+    pub count: u64
+}
+
+@derive(Eq, std.Json)
+pub struct BoardStatus {
+    pub board: str
+    pub total: u64
+    pub by_column: Vec<ColumnCount>
+}
+
+@derive(Eq, std.Json)
+pub struct DueOut {
+    pub sent: str
+    pub offset_days: i64
+    pub followup_date: str
+}
+
+pub fn read_input_path(path: str) -> Result<str, todo.core.Validation> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" {
+        let text = try {
+            read_stdin_all()?
+        } catch {
+            todo.core.Validation { message, hint } => return Result.Err(todo.core.Validation { message: message.clone(), hint: hint.clone() })
+        }
+        return Result.Ok(text)
+    }
+    try {
+        Result.Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => Result.Err(todo.core.Validation { message: "cannot read file '${path}'", hint: "Check the file path and permissions" })
+    }
+}
+
+pub fn cmd_outreach(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, http.Client } {
+    if ctx.p.pos.len() < 2 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo outreach fetch|gate|sync|push|status|due", "")) }
+    let sub = ctx.p.pos[1]
+    if sub == "gate" {
+        if ctx.p.pos.len() < 3 { return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "usage: todo outreach gate <file>", "")) }
+        let body = match read_input_path(ctx.p.pos[2]) {
+            .Ok { value } => value
+            .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+        }
+        let meta = ctx.p.value("--meta")
+        let title = ctx.p.value("--title")
+        if meta is .Some(m) {
+            let t = title ?? "Outreach"
+            let draft = todo.core.CardDraft { title: t, body_md: body, meta_json: m }
+            let ok = try {
+                let audited = todo.core.audit_draft(draft)?
+                let _ = audited.into_draft()
+                true
+            } catch {
+                todo.core.GateRejected { rule, message, hint } => {
+                    print_resp(ctx, todo.transport.rpc_err(0, .GateRejected, "${rule}: ${message}", hint.clone()))
+                    false
+                }
+            }
+            if !ok { return 4 }
+            if ctx.p.has("--json") { write_stdout("{\"ok\":true}\n") } else { write_stdout("gate: ok\n") }
+            return 0
+        }
+        if title is .Some(t) {
+            let low = todo.core.lower_ascii_text(t)
+            let role_ok = try {
+                todo.core.check_role(low)?
+                true
+            } catch {
+                todo.core.GateRejected { rule, message, hint } => {
+                    print_resp(ctx, todo.transport.rpc_err(0, .GateRejected, "${rule}: ${message}", hint.clone()))
+                    false
+                }
+            }
+            if !role_ok { return 4 }
+        }
+        let body_ok = try {
+            todo.core.check_body_rules(body)?
+            true
+        } catch {
+            todo.core.GateRejected { rule, message, hint } => {
+                print_resp(ctx, todo.transport.rpc_err(0, .GateRejected, "${rule}: ${message}", hint.clone()))
+                false
+            }
+        }
+        if !body_ok { return 4 }
+        if ctx.p.has("--json") { write_stdout("{\"ok\":true}\n") } else { write_stdout("gate: ok\n") }
+        return 0
+    }
+    if sub == "push" {
+        let board = ctx.p.value("--project") ?? ctx.p.value("--board") ?? "morning-plate"
+        let file = ctx.p.value("--file") ?? "-"
+        let raw = match read_input_path(file) {
+            .Ok { value } => value
+            .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+        }
+        let items_opt: Option<Vec<OutreachItem>> = try {
+            Option.Some(std.json.decode<Vec<OutreachItem>>(raw)?)
+        } catch {
+            _ => Option.None
+        }
+        let items = match items_opt {
+            .Some(v) => v
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid outreach JSON array", "Each item needs external_id and title"))
+        }
+        let cur_resp = exec(ctx, .BoardCards { slug: board.clone(), q: todo.core.CardQuery { include_done: true } })
+        if !cur_resp.ok { return print_resp(ctx, cur_resp) }
+        let snapshot = match decode_payload<todo.core.BoardSnapshot>(cur_resp) {
+            .Some(s) => s
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad board snapshot", ""))
+        }
+        let preserve = ctx.p.has("--preserve-order")
+        let outcomes: Vec<BatchOutcome> = []
+        let total = items.len()
+        for k in 0..total {
+            let idx = if preserve { total - 1 - k } else { k }
+            let item = items[idx].clone()
+            let existing_id: Option<u64> = .None
+            let existing_bucket: str = ""
+            for c in snapshot.cards {
+                if c.external_key is .Some(ek) && ek == item.external_id {
+                    existing_id = .Some(c.id)
+                    existing_bucket = c.column_slug.clone()
+                    break
+                }
+            }
+            if existing_id is .Some(eid) {
+                outcomes.push(BatchOutcome { external_id: item.external_id.clone(), task_id: eid, action: "exists", bucket: existing_bucket })
+                continue
+            }
+            let body_text = item.body.clone()
+            if !item.steps.is_empty() {
+                body_text = todo.core.append_steps(body_text, item.steps.clone())
+            }
+            let steps = todo.core.parse_steps(body_text)
+            let tags: Vec<todo.core.Tag> = []
+            for label in item.labels {
+                tags.push(todo.core.Tag { name: label.clone(), color: "" })
+            }
+            let meta_json = match item.meta {
+                .Some(v) => std.json.Value.encode(v)
+                .None => "{}"
+            }
+            let due: Option<str> = match item.due {
+                .Some(expr) => match due_value(ctx, expr) {
+                    .Some(d) => Option.Some(d)
+                    .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid due for ${item.external_id}", ""))
+                }
+                .None => Option.None
+            }
+            let rank: Option<f64> = match item.rank {
+                .Some(r) => Option.Some(r)
+                .None => Option.Some(((idx + 1) * 100).to_f64())
+            }
+            let bucket: str = match item.bucket { .Some(b) => b.clone(), .None => "" }
+            let draft = todo.core.CardDraft {
+                title: item.title
+                column: item.bucket
+                rank
+                body_md: body_text
+                steps
+                tags
+                meta_json
+                due_at: due
+                starred: item.star
+                assignee_kind: .Any
+                expect_version: .None
+            }
+            if ctx.p.has("--dry-run") {
+                if snapshot.board.policy is .Outreach {
+                    let passed = try {
+                        let audited = todo.core.audit_draft(draft.clone())?
+                        let _ = audited.into_draft()
+                        true
+                    } catch {
+                        todo.core.GateRejected { rule, message, hint } => {
+                            print_resp(ctx, todo.transport.rpc_err(0, .GateRejected, "${rule}: ${message}", hint.clone()))
+                            false
+                        }
+                    }
+                    if !passed { return 4 }
+                }
+                outcomes.push(BatchOutcome { external_id: item.external_id.clone(), task_id: 0, action: "would_create", bucket })
+                continue
+            }
+            let resp = exec(ctx, .UpsertByKey { slug: board.clone(), key: item.external_id.clone(), draft, idem: Option.None })
+            if !resp.ok { return print_resp(ctx, resp) }
+            let out = match decode_payload<todo.core.UpsertOutcome>(resp) {
+                .Some(o) => o
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad upsert response", ""))
+            }
+            outcomes.push(BatchOutcome {
+                external_id: item.external_id.clone()
+                task_id: out.card.card.id
+                action: if out.created { "created".clone() } else { "updated".clone() }
+                bucket
+            })
+        }
+        if preserve { outcomes.reverse() }
+        return print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(outcomes)))
+    }
+    if sub == "sync" {
+        let board = ctx.p.value("--project") ?? ctx.p.value("--board") ?? "morning-plate"
+        let resp = exec(ctx, .BoardCards { slug: board, q: todo.core.CardQuery { include_done: true } })
+        if !resp.ok { return print_resp(ctx, resp) }
+        let snap = match decode_payload<todo.core.BoardSnapshot>(resp) {
+            .Some(s) => s
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad board snapshot", ""))
+        }
+        let out: Vec<SyncCard> = []
+        for c in snap.cards {
+            let labels: Vec<str> = []
+            for t in c.tags { labels.push(t.name.clone()) }
+            out.push(SyncCard {
+                id: c.id
+                title: c.title.clone()
+                done: c.column_kind is .Done
+                bucket_title: c.column_slug.clone()
+                labels
+                updated: c.updated_at.clone()
+                is_orphaned: false
+            })
+        }
+        return print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(out)))
+    }
+    if sub == "status" {
+        let board = ctx.p.value("--project") ?? ctx.p.value("--board") ?? "morning-plate"
+        let resp = exec(ctx, .BoardCards { slug: board.clone(), q: todo.core.CardQuery { include_done: true } })
+        if !resp.ok { return print_resp(ctx, resp) }
+        let snap = match decode_payload<todo.core.BoardSnapshot>(resp) {
+            .Some(s) => s
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad board snapshot", ""))
+        }
+        let cols: Vec<ColumnCount> = []
+        for col in snap.columns {
+            let n: u64 = 0
+            for c in snap.cards {
+                if c.column_slug == col.slug { n += 1 }
+            }
+            cols.push(ColumnCount { column: col.slug.clone(), count: n })
+        }
+        let st = BoardStatus { board, total: snap.cards.len(), by_column: cols }
+        return print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(st)))
+    }
+    if sub == "due" {
+        let sent = ctx.p.value("--sent") ?? ctx.p.value("--date") ?? return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "--sent YYYY-MM-DD is required", ""))
+        let offset: i64 = if ctx.p.value("--offset") is .Some(v) {
+            match parse_u64_opt(v) {
+                .Some(n) => n.to_i64()
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --offset", ""))
+            }
+        } else if ctx.p.value("--days") is .Some(v) {
+            match parse_u64_opt(v) {
+                .Some(n) => n.to_i64()
+                .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --days", ""))
+            }
+        } else { 4 }
+        let region_name = ctx.p.value("--region") ?? "EU"
+        let out: Option<DueOut> = try {
+            let d = todo.core.followup_date(sent.clone(), offset, region_name)?
+            Option.Some(DueOut { sent, offset_days: offset, followup_date: d })
+        } catch {
+            todo.core.Validation { .. } => Option.None
+        }
+        match out {
+            .Some(o) => {
+                if ctx.p.has("--json") { write_stdout("${std.json.encode(o)}\n") } else { write_stdout("${o.followup_date}\n") }
+                return 0
+            }
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid sent date or region", "Use YYYY-MM-DD")),
+        }
+    }
+    if sub == "fetch" {
+        let url = ctx.p.value("--url") ?? "https://hn.algolia.com/api/v1/search?tags=job&query=engineer"
+        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 10_000 })
+        let body = try {
+            let resp = http.Client.execute(req)?
+            resp.text()?
+        } catch {
+            _ => return print_resp(ctx, todo.transport.rpc_err(0, .NetworkError, "fetch failed", "Check network access")),
+        }
+        write_stdout("${body}\n")
+        return 0
+    }
+    print_resp(ctx, todo.transport.rpc_err(0, .Validation, "unknown outreach subcommand '${sub}'", ""))
+}

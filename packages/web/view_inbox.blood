@@ -1,0 +1,340 @@
+/// Human Inbox: flat-row grouped triage buckets — Needs You, Morning Plate, Agent Activity.
+namespace todo.web
+
+pub fn draw_inbox(s: State, mut v: web.View<Msg>) {
+    let needs_n = visible_needs_human(s).len()
+    let plate_n = visible_morning_plate(s).len()
+    let total = needs_n + plate_n
+    v.div { v =>
+        v.class("view-board view-inbox")
+        v.div { v =>
+            v.class("board-topbar")
+            v.div { v =>
+                v.class("board-topbar__left")
+                v.h1 { v => v.class("board-title"); v.text("Inbox") }
+                v.span { v => v.class("board-count"); v.text("${total} cards") }
+            }
+            v.div { v =>
+                v.class("board-topbar__right")
+                ds_btn(.Ghost, .Sm, "Refresh", .Some("R"), .Refresh, mut v)
+            }
+        }
+        v.div { v =>
+            v.class("view-scroll")
+            v.div { v =>
+                v.class("list-wrap")
+                match s.inbox {
+                    .None => ds_skeleton_inbox(mut v),
+                    .Some(_) => {
+                        draw_needs_you(s, mut v)
+                        draw_morning_plate(s, mut v)
+                        draw_activity(s, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_needs_you(s: State, mut v: web.View<Msg>) {
+    let needs = visible_needs_human(s)
+    v.section { v =>
+        v.class("list-group")
+        ds_list_group_head("Needs You", needs.len(), "listsq pal-2", mut v)
+        if needs.len() == 0u64 {
+            ds_empty_state("Nothing needs you right now", "When an agent hands off a decision, the card lands here with its question and artifact paths.", .None, .None, .None, mut v)
+        } else {
+            for i in 0..needs.len() {
+                draw_handoff_card(s, needs[i].clone(), mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_handoff_card(s: State, c: CardSummary, mut v: web.View<Msg>) {
+    let draft = inbox_draft(s, c.id)
+    let detail = inbox_detail(s, c.id)
+    let done = c.column_kind == .Done
+    v.article { v =>
+        v.key("inbox-${c.id}")
+        v.class("handoff")
+        v.div { v =>
+            v.class("handoff__top")
+            v.button { v =>
+                v.class(if done { "rowdone is-on" } else { "rowdone" })
+                v.type_attr("button")
+                v.aria_label(if done { "Card is done" } else { "Mark card done" })
+                v.on_pointer_down(.Noop)
+                v.on_click(.CardDone(c.id))
+                if done { ds_icon_check(12, mut v) } else { ds_icon_circle(12, mut v) }
+            }
+            v.div { v =>
+                v.class("handoff__meta")
+                match c.external_key {
+                    .Some(k) => {
+                        v.span { v => v.class("card__key"); v.text(k.clone()) }
+                    }
+                    .None => ()
+                }
+                v.span { v => v.class("rowmeta__board"); v.text("${c.board_slug} / ${c.column_slug}") }
+                let actor = if !c.updated_by.is_empty() { c.updated_by.clone() } else {
+                    match c.claim {
+                        .Some(cl) => cl.actor.clone()
+                        .None => "agent".clone()
+                    }
+                }
+                v.span { v => v.class("mono"); v.text(actor) }
+            }
+        }
+        v.button { v =>
+            v.class("list-row__title")
+            v.type_attr("button")
+            v.on_click(.OpenCard(c.id))
+            v.text(c.title.clone())
+        }
+        match detail {
+            .Some(det) => {
+                match det.card.human_prompt {
+                    .Some(p) => {
+                        if !p.ask.is_empty() {
+                            v.p { v =>
+                                v.class("handoff__ask")
+                                v.text(p.ask.clone())
+                            }
+                        }
+                        if p.options.len() > 0u64 {
+                            v.div { v =>
+                                v.class("pillrow")
+                                for oi in 0..p.options.len() {
+                                    let opt = p.options[oi].clone()
+                                    let picked = draft.choice == opt
+                                    v.button { v =>
+                                        v.class(if picked { "pill is-picked" } else { "pill" })
+                                        v.type_attr("button")
+                                        v.on_click(.InboxOptionPick(c.id, oi.to_u32()))
+                                        v.text(opt.clone())
+                                    }
+                                }
+                            }
+                        }
+                        if p.artifacts.len() > 0u64 {
+                            v.div { v =>
+                                v.class("pillrow")
+                                for ai in 0..p.artifacts.len() {
+                                    v.span { v =>
+                                        v.class("artifact")
+                                        v.text(p.artifacts[ai].clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        v.div { v =>
+            v.class("handoff__actions")
+            v.input { v =>
+                v.class("input")
+                v.type_attr("text")
+                v.placeholder("Decision note (optional)")
+                v.aria_label("Decision note")
+                v.prop_str("value", draft.note)
+                v.on_input(.InboxNoteInput(c.id))
+            }
+            ds_btn(.Primary, .Sm, "Approve → Active", .None, .InboxApproveActive(c.id), mut v)
+            ds_btn(.Secondary, .Sm, "Approve → Done", .None, .InboxApproveDone(c.id), mut v)
+            ds_btn(.Ghost, .Sm, "Open", .None, .OpenCard(c.id), mut v)
+        }
+    }
+}
+
+priv fn draw_morning_plate(s: State, mut v: web.View<Msg>) {
+    let plate = visible_morning_plate(s)
+    v.section { v =>
+        v.class("list-group")
+        ds_list_group_head("Morning Plate", plate.len(), "listsq pal-5", mut v)
+        v.div { v =>
+            v.class("plate-meter")
+            ds_progress(plate.len(), 3u64, true, mut v)
+        }
+        if plate.len() == 0u64 {
+            ds_empty_state("Nothing plated yet", "Outreach cards ready to send land here, newest first, three per morning.", .None, .None, .None, mut v)
+        } else {
+            for i in 0..plate.len() {
+                draw_plate_card(s, plate[i].clone(), i + 1u64, mut v)
+            }
+        }
+    }
+}
+
+priv fn plate_preview_text(md: str) -> str {
+    let blocks = extract_code_blocks(md.clone())
+    if blocks.len() > 0u64 { return blocks[0].code.clone() }
+    md.clone()
+}
+
+priv fn draw_plate_card(s: State, c: CardSummary, slot: u64, mut v: web.View<Msg>) {
+    let done = c.column_kind == .Done
+    v.article { v =>
+        v.key("inbox-${c.id}")
+        v.class("plate")
+        v.button { v =>
+            v.class(if done { "rowdone is-on" } else { "rowdone" })
+            v.type_attr("button")
+            v.aria_label(if done { "Card is done" } else { "Mark card done" })
+            v.on_pointer_down(.Noop)
+            v.on_click(.CardDone(c.id))
+            if done { ds_icon_check(12, mut v) } else { ds_icon_circle(12, mut v) }
+        }
+        v.span { v =>
+            v.class("plate__slot")
+            v.text("Slot ${slot}")
+        }
+        v.div { v =>
+            v.class("plate__body")
+            v.button { v =>
+                v.class("plate__title")
+                v.type_attr("button")
+                v.on_click(.OpenCard(c.id))
+                v.text(c.title.clone())
+            }
+            v.div { v =>
+                v.class("plate__meta")
+                match c.external_key {
+                    .Some(k) => {
+                        v.span { v => v.class("card__key"); v.text(k.clone()) }
+                    }
+                    .None => ()
+                }
+                if c.starred {
+                    v.span { v => v.class("rowstar"); ds_icon_star_filled(12, mut v) }
+                }
+                v.span { v => v.text("${c.board_slug} / ${c.column_slug}") }
+            }
+            match inbox_detail(s, c.id) {
+                .Some(det) => {
+                    let note = plate_preview_text(det.card.body_md.clone())
+                    let shown = note.trim().clone()
+                    if !shown.is_empty() {
+                        let chars = char_count(note.clone())
+                        v.div { v =>
+                            v.class("plate-preview")
+                            v.span { v =>
+                                v.class("plate-preview__text")
+                                v.text(shown.clone())
+                            }
+                            v.span { v =>
+                                v.class("plate-preview__count")
+                                v.text("${chars} chars")
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        v.div { v =>
+            v.class("plate__actions")
+            let copied = match s.plate_copied_id {
+                .Some(pid) => pid == c.id
+                .None => false
+            }
+            let copy_label = if copied { "Copied ✓" } else { "Copy Note" }
+            ds_btn(.Primary, .Sm, copy_label, .None, .PlateCopy(c.id), mut v)
+            ds_btn(.Secondary, .Sm, "Done", .None, .PlateDone(c.id), mut v)
+            ds_btn(.Ghost, .Sm, "Not Now", .None, .PlatePark(c.id), mut v)
+            ds_btn(.Ghost, .Sm, "Replied", .None, .PlateReply(c.id), mut v)
+            ds_btn(.Ghost, .Sm, "Open", .None, .OpenCard(c.id), mut v)
+        }
+    }
+}
+
+priv fn draw_activity(s: State, mut v: web.View<Msg>) {
+    let digest_n = match s.inbox {
+        .Some(b) => b.agent_digest.len()
+        .None => 0u64
+    }
+    v.section { v =>
+        v.class("list-group")
+        v.div { v =>
+            v.class("list-group__head")
+            v.span { v => v.class("listsq pal-3") }
+            v.h2 { v => v.class("list-group__title"); v.text("Agent Activity & Undo") }
+            v.span { v => v.class("list-group__count"); v.text("${digest_n}") }
+            v.div { v =>
+                v.class("list-group__tools")
+                ds_btn(.Secondary, .Sm, "Rollback Agent", .None, .OpenRollback, mut v)
+            }
+        }
+        match s.inbox {
+            .Some(b) => {
+                if b.agent_digest.len() > 0u64 {
+                    for i in 0..b.agent_digest.len() {
+                        let d = b.agent_digest[i]
+                        v.div { v =>
+                            v.key("inbox-digest-${i}")
+                            v.class("digest-row u-tabular")
+                            v.span { v => v.class("digest-actor"); v.text(d.actor.clone()) }
+                            v.span { v => v.text("${d.moved} moved") }
+                            v.span { v => v.text("${d.handoffs} handoffs") }
+                            v.span { v => v.text("${d.patches} patches") }
+                            v.span { v => v.text("${d.conflicts} conflicts") }
+                            v.span { v => v.text("${d.burst_trips} burst trips") }
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+        v.div { v =>
+            v.class("list-group__subhead")
+            v.text("Recent events")
+        }
+        if s.inbox_events.len() == 0u64 {
+            v.div { v =>
+                v.class("list-empty")
+                v.text("No recent events.")
+            }
+        } else {
+            let start = if s.inbox_events.len() > 20u64 { s.inbox_events.len() - 20u64 } else { 0u64 }
+            let i = s.inbox_events.len()
+            while i > start {
+                i -= 1u64
+                draw_event_row(s, s.inbox_events[i], mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_event_row(s: State, ev: Event, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.key("inbox-event-${ev.id}")
+        v.class("event-row")
+        v.span { v =>
+            v.class("event-kind")
+            v.text(if ev.kind.is_empty() { "event".clone() } else { ev.kind.clone() })
+        }
+        v.span { v =>
+            v.class("event-meta")
+            let actor = if ev.actor.is_empty() { "unknown".clone() } else { ev.actor.clone() }
+            let key = match ev.external_key {
+                .Some(k) => k.clone()
+                .None => "#${ev.card_id ?? 0u64}".clone()
+            }
+            let cols = match ev.to_col {
+                .Some(t) => " -> ${t}".clone()
+                .None => "".clone()
+            }
+            let board = if ev.board_slug.is_empty() { "".clone() } else { "${ev.board_slug} · ".clone() }
+            v.text("${board}${actor} · ${key}${cols}")
+        }
+        v.span { v =>
+            v.class("time")
+            v.text(format_relative(ev.created_at.clone(), s.now_ms.to_i64()))
+        }
+        ds_btn(.Secondary, .Sm, "Undo", .None, .UndoEvent(ev.id), mut v)
+    }
+}

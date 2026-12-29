@@ -1,0 +1,861 @@
+/// CardDialog: single-column Fizzy card modal with 6px accent bar, scrolling header/body,
+/// move-to-column list, comments bubbles, desktop ActionButtons and mobile 4-col footer.
+namespace todo.web
+
+priv fn kind_label(k: CommentKind) -> str {
+    match k {
+        .Note => "note"
+        .Handoff => "handoff"
+        .Decision => "decision"
+        .Artifact => "artifact"
+    }
+}
+
+priv fn comment_class(k: CommentKind) -> str {
+    match k {
+        .Note => "comment comment--note"
+        .Handoff => "comment comment--handoff"
+        .Decision => "comment comment--decision"
+        .Artifact => "comment comment--artifact"
+    }
+}
+
+priv fn tag_cls(color: str) -> str {
+    let c = std.text.ascii_lower_str(color.clone())
+    if c == "blue" { "tag tag--blue" }
+    else if c == "green" { "tag tag--green" }
+    else if c == "yellow" { "tag tag--yellow" }
+    else if c == "mauve" { "tag tag--mauve" }
+    else if c == "pink" { "tag tag--pink" }
+    else if c == "teal" { "tag tag--teal" }
+    else if c == "peach" { "tag tag--peach" }
+    else if c == "sky" { "tag tag--sky" }
+    else if c == "red" { "tag tag--red" }
+    else if c == "purple" || c == "#cba6f7" { "tag tag--mauve" }
+    else if c == "gold" || c == "#f59e0b" { "tag tag--yellow" }
+    else { "tag" }
+}
+
+priv fn dialog_board_outreach(s: State) -> bool {
+    match s.snapshot {
+        .Some(snap) => snap.board.policy == .Outreach
+        .None => false
+    }
+}
+
+priv fn assignee_chip_text(s: State, c: Card) -> str {
+    match c.assignee_kind {
+        .Any => "Any".clone()
+        .Human => if !s.actor.is_empty() { s.actor.clone() } else { "human".clone() }
+        .Agent => match c.claim_actor {
+            .Some(a) => a.clone()
+            .None => "agent".clone()
+        }
+    }
+}
+
+priv fn actor_initial(actor: str) -> str {
+    let a = actor.clone()
+    let at = std.text.rfind(a, ":") ?? a.len()
+    let name = if at < a.len() { a[(at + 1u64)..a.len()].clone() } else { a.clone() }
+    if name.len() == 0u64 { return "?" }
+    let b = name.byte(0)
+    if b == 0u8 || b >= 128u8 { return "?" }
+    let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    let out = std.text.with_capacity(1u64)
+    std.text.push_byte(mut out, up)
+    out
+}
+
+priv fn active_col_slug(s: State) -> str {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.columns.len() {
+                let c = snap.columns[i]
+                if c.is_default { return c.slug.clone() }
+            }
+            for i in 0..snap.columns.len() {
+                let c = snap.columns[i]
+                if c.kind == .Active { return c.slug.clone() }
+            }
+        }
+        .None => ()
+    }
+    for i in 0..s.boards.len() {
+        for j in 0..s.boards[i].columns.len() {
+            let c = s.boards[i].columns[j]
+            if c.is_default { return c.slug.clone() }
+        }
+    }
+    "".clone()
+}
+
+pub fn draw_dialog(s: State, d: DialogState, mut v: web.View<Msg>) {
+    let starred = match d.card {
+        .Some(det) => det.card.starred
+        .None => false
+    }
+    v.div { v =>
+        v.class("overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(if starred { "dialog is-starred" } else { "dialog" })
+        v.role("dialog")
+        v.attr("aria-modal", "true")
+        v.aria_label("Card details")
+        v.div { v =>
+            v.class("dialog__accent-bar")
+        }
+        draw_close_button(mut v)
+        v.div { v =>
+            v.class("dialog__body")
+            match d.card {
+                .None => {
+                    if d.loading {
+                        ds_skeleton_dialog(mut v)
+                    } else if !d.error.is_empty() {
+                        v.div { v =>
+                            v.class("stack")
+                            v.p { v => v.class("error"); v.role("alert"); v.text(d.error.clone()) }
+                            ds_btn(.Secondary, .Sm, "Retry", .None, .OpenCard(d.card_id), mut v)
+                        }
+                    }
+                }
+                .Some(det) => {
+                    draw_dialog_header(s, d, det.clone(), mut v)
+                    if d.editing {
+                        draw_edit_form(d, mut v)
+                    } else {
+                        let c = det.card.clone()
+                        if c.needs_human {
+                            draw_decision_box(d, c.clone(), mut v)
+                        }
+                        draw_description(d, c.clone(), mut v)
+                        let links = extract_meta_links(c.meta_json.clone())
+                        if links.len() > 0u64 {
+                            v.div { v =>
+                                v.class("urlchips")
+                                for i in 0..links.len() {
+                                    let link = links[i]
+                                    match web.SafeUrl.parse(link.url.clone()) {
+                                        .Some(safe) => {
+                                            v.a_safe(safe, { v =>
+                                                v.class("urlchip")
+                                                v.target_blank()
+                                                v.rel("noopener noreferrer")
+                                                v.text("${link.label} ↗")
+                                            })
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                            }
+                        }
+                        draw_steps(d, c.clone(), mut v)
+                        draw_move_section(s, det.clone(), mut v)
+                        draw_deps_section(s, d, det.clone(), mut v)
+                        draw_comments(s, d, det, mut v)
+                    }
+                    if !d.error.is_empty() {
+                        v.p { v => v.class("error"); v.role("alert"); v.text(d.error.clone()) }
+                    }
+                }
+            }
+        }
+        match d.card {
+            .Some(det) => {
+                if !d.editing {
+                    v.div { v =>
+                        v.class("dialog__footer")
+                        draw_dialog_footer_actions(s, d, det.clone(), mut v)
+                    }
+                    draw_mobile_footer(s, d, det, mut v)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn draw_close_button(mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class("dialog__close")
+        v.type_attr("button")
+        v.aria_label("Close card")
+        v.on_click(.CloseDialog)
+        ds_icon_x(16, mut v)
+    }
+}
+
+priv fn draw_dialog_header(s: State, d: DialogState, det: CardDetail, mut v: web.View<Msg>) {
+    let c = det.card.clone()
+    let board_title = board_title_of_slug(s, det.board_slug.clone())
+    v.div { v =>
+        v.class("dialog__header")
+        v.div { v =>
+            v.class("dialog__eyebrow")
+            v.span { v => v.class("dialog__board-badge"); v.text(board_title) }
+            match c.external_key {
+                .Some(k) => { v.span { v => v.class("badge badge--key"); v.text("#${k}") } }
+                .None => ()
+            }
+            for ti in 0..c.tags.len() {
+                let tag = c.tags[ti]
+                v.span { v =>
+                    v.class("dialog__tag")
+                    v.text("#${tag.name}")
+                }
+            }
+            if det.column_kind == .Done {
+                v.span { v => v.class("dialog__done-badge"); v.text("Done") }
+            }
+        }
+        v.h2 { v =>
+            v.class("dialog__title")
+            v.attr("id", "dialog-title")
+            v.text(c.title.clone())
+        }
+        v.div { v =>
+            v.class("dialog__meta-strip")
+            v.span { v =>
+                v.class("meta-chip meta-chip--assignee")
+                v.span { v =>
+                    v.class("meta-avatar")
+                    v.text(actor_initial(assignee_chip_text(s, c.clone())))
+                }
+                v.text(assignee_chip_text(s, c.clone()))
+            }
+            match c.due_at {
+                .Some(due) => {
+                    let dl = format_due(due.clone(), s.now_ms.to_i64())
+                    let tone_cls = match dl.tone {
+                        .Overdue => "danger"
+                        .Today => "warn"
+                        .Soon => "accent"
+                        .Normal => "neutral"
+                    }
+                    v.span { v =>
+                        v.class("meta-chip meta-chip--due meta-chip--${tone_cls}")
+                        ds_icon_calendar(12, mut v)
+                        v.text(dl.text)
+                    }
+                }
+                .None => ()
+            }
+            match c.claim_actor {
+                .Some(actor) => {
+                    let remain = match c.claim_expires_at {
+                        .Some(exp) => format_lease_remaining(exp, s.now_ms.to_i64())
+                        .None => "".clone()
+                    }
+                    v.span { v =>
+                        v.class("meta-chip meta-chip--lease")
+                        v.span { v => v.class("claim-dot") }
+                        v.text(" Agent lease: ${actor} ${remain}")
+                    }
+                    v.button { v =>
+                        v.class("meta-release")
+                        v.type_attr("button")
+                        v.aria_label("Release agent lease")
+                        v.on_click(.ForceRelease(d.card_id))
+                        v.text("Release")
+                    }
+                }
+                .None => ()
+            }
+            for i in 0..det.blocked_by.len() {
+                let bid = det.blocked_by[i]
+                v.button { v =>
+                    v.class("meta-chip meta-chip--blocked")
+                    v.type_attr("button")
+                    v.aria_label("Remove blocker #${bid}")
+                    v.on_click(.DepRemove(bid))
+                    v.text("Blocked by #${bid}")
+                }
+            }
+            let ver_key = match c.external_key {
+                .Some(k) => "#${k}"
+                .None => "#${c.id}"
+            }
+            v.span { v =>
+                v.class("dialog__version")
+                v.text("${ver_key} · v${c.version}")
+            }
+        }
+    }
+}
+
+priv fn draw_description(d: DialogState, c: Card, mut v: web.View<Msg>) {
+    if c.body_md.trim().is_empty() {
+        v.p { v =>
+            v.class("dialog__empty-desc")
+            v.text("No description yet.")
+        }
+    } else {
+        v.div { v =>
+            v.class("description-frame typeset-card")
+            v.div { v =>
+                v.class("md")
+                draw_md_options(mut v, c.body_md.clone(), true, d.copied_block_idx)
+            }
+        }
+    }
+}
+
+priv fn draw_move_section(s: State, det: CardDetail, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("dialog__move-section")
+        v.h3 { v => v.class("section-title"); v.text("Move to column") }
+        match s.snapshot {
+            .Some(snap) => {
+                v.div { v =>
+                    v.class("dialog__move-list")
+                    v.attr("role", "radiogroup")
+                    v.aria_label("Move to column")
+                    for i in 0..snap.columns.len() {
+                        let col = snap.columns[i]
+                        let current = col.slug == det.column_slug
+                        v.label { v =>
+                            v.key("move-col-${col.slug}")
+                            v.class(if current { "dialog__move-row is-current" } else { "dialog__move-row" })
+                            v.input { v =>
+                                v.class("dialog__move-input")
+                                v.type_attr("radio")
+                                v.name_attr("move-col")
+                                v.value_prop(col.slug.clone())
+                                v.checked_prop(current)
+                                v.aria_label("Move to ${col.title}")
+                                v.on_change(.MovePick)
+                            }
+                            v.span { v => v.class("dialog__move-title"); v.text(col.title.clone()) }
+                            if current {
+                                v.span { v => v.class("dialog__move-current"); v.text("Current") }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                v.p { v => v.class("muted"); v.text("Open a board to move") }
+            }
+        }
+    }
+}
+
+priv fn draw_deps_section(s: State, d: DialogState, det: CardDetail, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("dialog__deps-section")
+        v.button { v =>
+            v.class(if d.deps_open { "dialog__deps-toggle is-open" } else { "dialog__deps-toggle" })
+            v.type_attr("button")
+            v.attr("aria-expanded", if d.deps_open { "true" } else { "false" })
+            v.on_click(.ToggleDialogDeps)
+            v.text(if d.deps_open { "Deps & assignee ▴" } else { "Deps & assignee ▾" })
+        }
+        if d.deps_open {
+            draw_deps_panel(s, det, mut v)
+        }
+    }
+}
+
+priv fn draw_action_btn(label: str, kbd: Option<str>, cls: str, msg: Msg, icon: u32, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class("abtn ${cls}")
+        v.type_attr("button")
+        v.on_click(msg)
+        match icon {
+            1u32 => ds_icon_pencil(18, mut v)
+            2u32 => ds_icon_check(18, mut v)
+            3u32 => ds_icon_clock(18, mut v)
+            4u32 => ds_icon_star(18, mut v)
+            5u32 => ds_icon_star_filled(18, mut v)
+            6u32 => ds_icon_x(18, mut v)
+            _ => ()
+        }
+        v.span { v => v.class("abtn__label"); v.text(label) }
+        match kbd {
+            .Some(k) => ds_kbd(k, mut v)
+            .None => ()
+        }
+    }
+}
+
+priv fn draw_reopen_desktop(s: State, mut v: web.View<Msg>) {
+    let slug = active_col_slug(s)
+    if slug.is_empty() { return }
+    v.label { v =>
+        v.class("abtn abtn--done abtn--reopen")
+        v.input { v =>
+            v.class("abtn__radio")
+            v.type_attr("radio")
+            v.name_attr("reopen-col")
+            v.value_prop(slug)
+            v.aria_label("Reopen card")
+            v.on_change(.MovePick)
+        }
+        v.span { v => v.class("abtn__label"); v.text("Reopen") }
+    }
+}
+
+priv fn draw_dialog_footer_actions(s: State, d: DialogState, det: CardDetail, mut v: web.View<Msg>) {
+    let c = det.card.clone()
+    let star_cls = if c.starred { "abtn--star is-on" } else { "abtn--star" }
+    let star_label = if c.starred { "Unstar" } else { "Star" }
+    let star_icon = if c.starred { 5u32 } else { 4u32 }
+    draw_action_btn("Edit", .Some("E"), "abtn--edit", .EditStart, 1u32, mut v)
+    if det.column_kind == .Done {
+        draw_reopen_desktop(s, mut v)
+    } else {
+        draw_action_btn("Done", .Some("D"), "abtn--done is-active", .CardDone(d.card_id), 2u32, mut v)
+    }
+    draw_action_btn("Not Now", .Some("N"), "abtn--notnow", .CardNotNow(d.card_id), 3u32, mut v)
+    if dialog_board_outreach(s) {
+        draw_action_btn("Replied", .Some("R"), "abtn--replied", .CardReplied(d.card_id), 2u32, mut v)
+    }
+    draw_action_btn(star_label, .Some("G"), star_cls, .ToggleStar(d.card_id), star_icon, mut v)
+    draw_action_btn("Delete", .None, "abtn--delete", .RequestDelete(d.card_id), 6u32, mut v)
+}
+
+priv fn draw_mobile_footer(s: State, d: DialogState, det: CardDetail, mut v: web.View<Msg>) {
+    let c = det.card.clone()
+    v.div { v =>
+        v.class("dialog__mfooter")
+        v.button { v =>
+            v.class("mfoot-btn")
+            v.type_attr("button")
+            v.on_click(.EditStart)
+            ds_icon_pencil(18, mut v)
+            v.span { v => v.class("mfoot-btn__label"); v.text("Edit") }
+        }
+        if det.column_kind == .Done {
+            let slug = active_col_slug(s)
+            v.label { v =>
+                v.class("mfoot-btn mfoot-btn--done")
+                v.input { v =>
+                    v.class("abtn__radio")
+                    v.type_attr("radio")
+                    v.name_attr("reopen-col-m")
+                    v.value_prop(slug)
+                    v.aria_label("Reopen card")
+                    v.on_change(.MovePick)
+                }
+                ds_icon_rotate_ccw(18, mut v)
+                v.span { v => v.class("mfoot-btn__label"); v.text("Reopen") }
+            }
+        } else {
+            v.button { v =>
+                v.class("mfoot-btn mfoot-btn--done")
+                v.type_attr("button")
+                v.on_click(.CardDone(d.card_id))
+                ds_icon_check(18, mut v)
+                v.span { v => v.class("mfoot-btn__label"); v.text("Done") }
+            }
+        }
+        v.button { v =>
+            v.class(if c.starred { "mfoot-btn mfoot-btn--star is-on" } else { "mfoot-btn mfoot-btn--star" })
+            v.type_attr("button")
+            v.on_click(.ToggleStar(d.card_id))
+            if c.starred { ds_icon_star_filled(18, mut v) } else { ds_icon_star(18, mut v) }
+            v.span { v => v.class("mfoot-btn__label"); v.text("Star") }
+        }
+        v.button { v =>
+            v.class("mfoot-btn mfoot-btn--delete")
+            v.type_attr("button")
+            v.on_click(.RequestDelete(d.card_id))
+            ds_icon_x(18, mut v)
+            v.span { v => v.class("mfoot-btn__label"); v.text("Delete") }
+        }
+    }
+}
+
+priv fn draw_steps(d: DialogState, c: Card, mut v: web.View<Msg>) {
+    let done = 0u64
+    for i in 0..c.steps.len() {
+        if c.steps[i].done { done += 1u64 }
+    }
+    v.div { v =>
+        v.class("stack dialog__steps")
+        v.div { v =>
+            v.class("dialog__section-head")
+            v.h3 { v => v.class("section-title"); v.text("Steps") }
+            if c.steps.len() > 0u64 {
+                v.span { v => v.class("dialog__section-count"); v.text("${done}/${c.steps.len()}") }
+            }
+        }
+        if c.steps.len() > 0u64 {
+            ds_progress(done, c.steps.len(), false, mut v)
+        } else {
+            v.p { v => v.class("muted"); v.text("No steps yet.") }
+        }
+        for i in 0..c.steps.len() {
+            let st = c.steps[i]
+            v.label { v =>
+                v.key("step-${i}")
+                v.class(if st.done { "step is-done" } else { "step" })
+                v.input { v =>
+                    v.type_attr("checkbox")
+                    v.checked_prop(st.done)
+                    v.on_change(.StepToggle(i.to_u32()))
+                }
+                v.span { v => v.text(st.text.clone()) }
+            }
+        }
+        v.form { v =>
+            v.class("addstep")
+            v.on_submit(.StepAdd)
+            v.input { v =>
+                v.class("input")
+                v.type_attr("text")
+                v.name_attr("step")
+                v.placeholder("+ Add a step")
+                v.aria_label("New step text")
+                v.prop_str("value", d.step_draft)
+                v.on_input(.StepDraftInput)
+            }
+            ds_submit_btn(.Secondary, .Sm, "Add step", .None, mut v)
+        }
+    }
+}
+
+priv fn draw_decision_box(d: DialogState, c: Card, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("decision")
+        v.h3 { v => v.class("section-title"); v.text("Needs Your Decision") }
+        match c.human_prompt {
+            .Some(p) => {
+                if !p.ask.is_empty() {
+                    v.p { v => v.text(p.ask.clone()) }
+                }
+                if p.options.len() > 0u64 {
+                    v.div { v =>
+                        v.class("pillrow")
+                        for oi in 0..p.options.len() {
+                            let opt = p.options[oi].clone()
+                            v.button { v =>
+                                v.class(if d.approve_choice == opt { "pill is-picked" } else { "pill" })
+                                v.type_attr("button")
+                                v.on_click(.ApprovePick(oi.to_u32()))
+                                v.text(opt.clone())
+                            }
+                        }
+                    }
+                }
+                if p.artifacts.len() > 0u64 {
+                    v.div { v =>
+                        v.class("pillrow")
+                        for i in 0..p.artifacts.len() {
+                            v.span { v => v.class("artifact"); v.text(p.artifacts[i].clone()) }
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+        v.input { v =>
+            v.class("input")
+            v.type_attr("text")
+            v.placeholder("Decision note (optional)")
+            v.aria_label("Decision note")
+            v.prop_str("value", d.approve_note)
+            v.on_input(.ApproveNoteInput)
+        }
+        v.div { v =>
+            v.class("pillrow")
+            ds_btn(.Primary, .Md, "Approve", .None, .ApproveSubmit, mut v)
+            ds_btn(.Secondary, .Sm, "Approve → Active", .None, .ApproveSubmitActive, mut v)
+            ds_btn(.Success, .Sm, "Approve → Done", .None, .ApproveSubmitDone, mut v)
+        }
+    }
+}
+
+priv fn dep_exists(list: Vec<u64>, id: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i] == id { return true }
+    }
+    false
+}
+
+priv fn draw_assignee_toggle(d: DialogState, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("assignee-seg")
+        v.attr("role", "group")
+        v.aria_label("Assignee")
+        v.button { v =>
+            v.class(if d.assignee_kind == .Any { "assignee-seg__btn is-active" } else { "assignee-seg__btn" })
+            v.type_attr("button")
+            v.attr("aria-pressed", if d.assignee_kind == .Any { "true" } else { "false" })
+            v.on_click(.DialogSetAssignee(.Any))
+            v.text("Any")
+        }
+        v.button { v =>
+            v.class(if d.assignee_kind == .Human { "assignee-seg__btn is-active" } else { "assignee-seg__btn" })
+            v.type_attr("button")
+            v.attr("aria-pressed", if d.assignee_kind == .Human { "true" } else { "false" })
+            v.on_click(.DialogSetAssignee(.Human))
+            v.text("Human")
+        }
+        v.button { v =>
+            v.class(if d.assignee_kind == .Agent { "assignee-seg__btn is-active" } else { "assignee-seg__btn" })
+            v.type_attr("button")
+            v.attr("aria-pressed", if d.assignee_kind == .Agent { "true" } else { "false" })
+            v.on_click(.DialogSetAssignee(.Agent))
+            v.text("Agent")
+        }
+    }
+}
+
+priv fn draw_deps_panel(s: State, det: CardDetail, mut v: web.View<Msg>) {
+    let d = det.card.clone()
+    v.div { v =>
+        v.class("deps-editor dialog__deps-panel")
+        v.div { v =>
+            v.class("deps-editor__row")
+            v.span { v => v.class("rail-label"); v.text("Blocked by") }
+            if det.blocked_by.len() == 0u64 {
+                v.span { v => v.class("muted"); v.text("None") }
+            }
+            for i in 0..det.blocked_by.len() {
+                let bid = det.blocked_by[i]
+                v.button { v =>
+                    v.class("pill")
+                    v.type_attr("button")
+                    v.aria_label("Remove blocker #${bid}")
+                    v.on_click(.DepRemove(bid))
+                    v.text("Blocked by #${bid} ×")
+                }
+            }
+        }
+        let draft = match s.dialog {
+            .Some(dd) => dd.dep_draft.clone()
+            .None => "".clone()
+        }
+        v.form { v =>
+            v.class("deps-editor__picker")
+            v.on_submit(.DepAddSubmit)
+            v.input { v =>
+                v.class("input")
+                v.type_attr("text")
+                v.name_attr("dep")
+                v.placeholder("Add blocker #id")
+                v.aria_label("Blocker card id")
+                v.prop_str("value", draft)
+                v.on_input(.DepDraftInput)
+            }
+            ds_submit_btn(.Secondary, .Sm, "Add blocker", .None, mut v)
+        }
+        match s.snapshot {
+            .Some(snap) => {
+                v.div { v =>
+                    v.class("deps-editor__picker")
+                    v.span { v => v.class("muted"); v.text("Quick add:") }
+                    let shown = 0u64
+                    let i = 0u64
+                    while i < snap.cards.len() && shown < 4u64 {
+                        let cid = snap.cards[i].id
+                        if cid != d.id && !dep_exists(det.blocked_by.clone(), cid) {
+                            v.button { v =>
+                                v.class("pill")
+                                v.type_attr("button")
+                                v.aria_label("Add blocker #${cid}")
+                                v.on_click(.DepAdd(cid))
+                                v.text("#${cid}")
+                            }
+                            shown += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            .None => ()
+        }
+        let ad = match s.dialog {
+            .Some(dd) => dd
+            .None => DialogState.new(d.id)
+        }
+        v.div { v =>
+            v.class("deps-editor__row")
+            v.span { v => v.class("rail-label"); v.text("Assignee") }
+            draw_assignee_toggle(ad, mut v)
+        }
+    }
+}
+
+priv fn draw_tag_swatches(d: DialogState, mut v: web.View<Msg>) {
+    let pal = tag_color_palette()
+    v.div { v =>
+        v.class("pillrow")
+        v.span { v => v.class("muted"); v.text("Color: ${d.edit_tag_color}") }
+        for i in 0..pal.len() {
+            let col = pal[i].clone()
+            let picked = col == d.edit_tag_color
+            v.button { v =>
+                v.class(if picked { "tag-swatch is-picked" } else { "tag-swatch" })
+                v.attr("data-color", col.clone())
+                v.type_attr("button")
+                v.aria_label("Tag color ${col}")
+                v.on_click(.EditTagColorPick(i.to_u32()))
+                v.text(if picked { "✓" } else { "" })
+            }
+        }
+    }
+}
+
+priv fn draw_edit_form(d: DialogState, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("stack dialog__edit-form")
+        v.label { v =>
+            v.class("field")
+            v.text("Title")
+            v.input { v =>
+                v.class("input")
+                v.attr("id", "edit-title")
+                v.type_attr("text")
+                v.aria_label("Card title")
+                v.prop_str("value", d.edit_title)
+                v.on_input(.EditTitleInput)
+            }
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Body (Markdown)")
+            v.textarea { v =>
+                v.class("textarea")
+                v.name_attr("body_md")
+                v.prop_str("value", d.edit_body)
+                v.on_input(.EditBodyInput)
+            }
+        }
+        v.p { v => v.class("muted"); v.text("Ctrl/⌘+Enter to save") }
+        v.div { v =>
+            v.class("field-row")
+            v.label { v =>
+                v.class("field")
+                v.text("Due date")
+                v.input { v =>
+                    v.class("input")
+                    v.type_attr("text")
+                    v.placeholder("YYYY-MM-DD")
+                    v.name_attr("due")
+                    v.prop_str("value", d.edit_due)
+                    v.on_input(.EditDueInput)
+                }
+            }
+            ds_btn(.Secondary, .Sm, "Today", .None, .EditDuePreset(0i32), mut v)
+            ds_btn(.Secondary, .Sm, "Tomorrow", .None, .EditDuePreset(1i32), mut v)
+            ds_btn(.Secondary, .Sm, "+4d", .None, .EditDuePreset(4i32), mut v)
+            ds_btn(.Ghost, .Sm, "Clear", .None, .EditDuePreset(-1i32), mut v)
+            v.label { v =>
+                v.class("field")
+                v.text("Rank")
+                v.input { v =>
+                    v.class("input")
+                    v.type_attr("text")
+                    v.name_attr("rank")
+                    v.prop_str("value", d.edit_rank)
+                    v.on_input(.EditRankInput)
+                }
+            }
+        }
+        v.div { v =>
+            v.class("stack")
+            v.span { v => v.class("rail-label"); v.text("Tags") }
+            v.div { v =>
+                v.class("tag-editor")
+                for i in 0..d.edit_tags_list.len() {
+                    let tg = d.edit_tags_list[i]
+                    v.span { v =>
+                        v.class("tag-editor__chip")
+                        v.text(tg.name.clone())
+                        v.button { v =>
+                            v.class("iconbtn")
+                            v.type_attr("button")
+                            v.aria_label("Remove tag ${tg.name}")
+                            v.on_click(.EditTagRemove(i.to_u32()))
+                            v.text("×")
+                        }
+                    }
+                }
+                v.form { v =>
+                    v.on_submit(.EditTagAdd)
+                    v.input { v =>
+                        v.class("tag-editor__input")
+                        v.attr("id", "edit-tag-input")
+                        v.type_attr("text")
+                        v.placeholder("tag name")
+                        v.aria_label("New tag name")
+                        v.prop_str("value", d.edit_tag_draft)
+                        v.on_input(.EditTagDraftInput)
+                    }
+                    ds_submit_btn(.Secondary, .Sm, "+ Add", .None, mut v)
+                }
+            }
+            draw_tag_swatches(d, mut v)
+        }
+        v.div { v =>
+            v.class("pillrow")
+            v.span { v => v.class("rail-label"); v.text("Assignee") }
+            draw_assignee_toggle(d, mut v)
+        }
+        v.div { v =>
+            v.class("pillrow")
+            ds_btn(.Primary, .Md, "Save", .None, .DialogSave, mut v)
+            ds_btn(.Ghost, .Md, "Cancel", .None, .EditCancel, mut v)
+        }
+    }
+}
+
+priv fn draw_comments(s: State, d: DialogState, det: CardDetail, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("stack dialog__comments")
+        v.h3 { v => v.class("section-title"); v.text("Discussion · Comments") }
+        if det.comments.len() == 0u64 {
+            v.p { v => v.class("muted"); v.text("No comments yet.") }
+        }
+        for i in 0..det.comments.len() {
+            let cm = det.comments[i]
+            v.div { v =>
+                v.key("comment-${cm.id}")
+                v.class(comment_class(cm.kind))
+                v.span { v => v.class("comment__avatar"); v.text(actor_initial(cm.actor.clone())) }
+                v.div { v =>
+                    v.class("comment__bubble")
+                    v.div { v =>
+                        v.class("comment__head")
+                        v.span { v => v.class("comment__actor"); v.text(cm.actor.clone()) }
+                        ds_badge(.Neutral, kind_label(cm.kind), mut v)
+                        v.span { v =>
+                            v.class("time")
+                            v.text(format_relative(cm.created_at.clone(), s.now_ms.to_i64()))
+                        }
+                    }
+                    v.div { v =>
+                        v.class("comment__body")
+                        v.text(cm.body_md.clone())
+                    }
+                }
+            }
+        }
+        v.form { v =>
+            v.class("stack comment-composer")
+            v.on_submit(.CommentSubmit)
+            v.span { v =>
+                v.class("comment__avatar comment__avatar--me")
+                v.text(actor_initial(s.actor.clone()))
+            }
+            v.div { v =>
+                v.class("comment-composer__main")
+                v.textarea { v =>
+                    v.class("textarea comment__textarea")
+                    v.name_attr("comment")
+                    v.attr("rows", "2")
+                    v.placeholder("Add a comment (plain Markdown)")
+                    v.aria_label("Add a comment")
+                    v.prop_str("value", d.comment_draft)
+                    v.on_input(.CommentDraftInput)
+                }
+                ds_submit_btn(.Primary, .Sm, "Add comment", .None, mut v)
+            }
+        }
+    }
+}

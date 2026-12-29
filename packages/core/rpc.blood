@@ -1,0 +1,64 @@
+namespace todo.core
+
+@derive(Eq, std.Json)
+pub struct RpcEnvelope {
+    pub proto_ver: u16 = 1
+    pub req_id: u64
+    pub token: Option<str> = .None
+    pub run_id: Option<str> = .None
+    pub is_tty: bool = false
+    pub as_human: bool = false
+    pub op: RpcOp
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RpcOp {
+    Health
+    WhoAmI
+    ListBoards
+    BoardCards { slug: str, q: CardQuery }
+    GetCard { id: u64 }
+    HumanInbox { since_iso: Option<str> }
+    EventsSince { slug: str, since_id: u64, limit: u64, wait_secs: u64 }
+    ClaimNext { board: str, req: ClaimNextReq }
+    ClaimCard { id: u64, req: ClaimReq }
+    RenewClaim { id: u64, ttl_secs: u64 }
+    ReleaseClaim { id: u64 }
+    Handoff { id: u64, req: HandoffReq }
+    Approve { id: u64, req: ApproveReq }
+    EnsureBoard { spec: BoardSpec }
+    UpsertByKey { slug: str, key: str, draft: CardDraft, idem: Option<str> }
+    PatchCard { id: u64, patch: CardPatch }
+    MoveCard { id: u64, dest: MoveReq }
+    SetDep { card_id: u64, blocked_by: u64, remove: bool }
+    DeleteCard { id: u64, purge: bool, reason: str }
+    AddComment { id: u64, req: CommentReq }
+    TidyBoard { slug: str, older_than_secs: u64 }
+    UndoEvent { event_id: u64 }
+    RollbackActor { target_actor: str, since_iso: str, dry_run: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RpcResp {
+    pub proto_ver: u16
+    pub req_id: u64
+    pub ok: bool
+    pub payload_json: str
+    pub error: Option<ErrorEnvelope>
+}
+
+pub fn encode_envelope(e: RpcEnvelope) -> str {
+    std.json.encode(e)
+}
+
+pub fn decode_envelope(s: str) -> RpcEnvelope fails { std.json.Bad } {
+    std.json.decode<RpcEnvelope>(s)?
+}
+
+pub fn encode_resp(r: RpcResp) -> str {
+    std.json.encode(r)
+}
+
+pub fn decode_resp(s: str) -> RpcResp fails { std.json.Bad } {
+    std.json.decode<RpcResp>(s)?
+}

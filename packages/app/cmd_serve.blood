@@ -1,0 +1,84 @@
+namespace todo.app
+
+pub struct ListenAddr {
+    pub addr: u32
+    pub port: u16
+    pub host: str
+}
+
+pub fn parse_octet(s: str) -> Option<u32> {
+    match parse_u64_opt(s) {
+        .Some(n) => if n > 255 { Option.None } else { Option.Some(n.to_u32()) },
+        .None => Option.None
+    }
+}
+
+pub fn parse_listen(s: str) -> Result<ListenAddr, todo.core.Validation> {
+    let t = s.trim()
+    let i = try { t.rfind(":")? } catch { std.NotFound { .. } => std.u64.MAX }
+    if i == std.u64.MAX {
+        return Result.Err(todo.core.Validation { message: "invalid --listen '${s}': expected host:port", hint: "Use 127.0.0.1:8013" })
+    }
+    let host: str = t[0..i].trim().clone()
+    let port_str: str = t[i + 1..t.len()].trim().clone()
+    let port = match parse_u64_opt(port_str) {
+        .Some(n) => {
+            if n > 65535 {
+                return Result.Err(todo.core.Validation { message: "invalid --listen port '${port_str}': must be 0..65535", hint: "" })
+            }
+            n.to_u16()
+        }
+        .None => return Result.Err(todo.core.Validation { message: "invalid --listen port '${port_str}'", hint: "Use a port in 0..65535" })
+    }
+    if host == "localhost" {
+        return Result.Ok(ListenAddr { addr: 0x7F000001, port, host: "127.0.0.1".clone() })
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return Result.Err(todo.core.Validation { message: "invalid --listen host '${host}': expected IPv4 address or localhost", hint: "Use 127.0.0.1:8013 or 0.0.0.0:8013" })
+    }
+    let a = match parse_octet(parts[0].clone()) {
+        .Some(v) => v
+        .None => return Result.Err(todo.core.Validation { message: "invalid --listen host '${host}'", hint: "Each IPv4 octet must be 0..255" })
+    }
+    let b = match parse_octet(parts[1].clone()) {
+        .Some(v) => v
+        .None => return Result.Err(todo.core.Validation { message: "invalid --listen host '${host}'", hint: "Each IPv4 octet must be 0..255" })
+    }
+    let c = match parse_octet(parts[2].clone()) {
+        .Some(v) => v
+        .None => return Result.Err(todo.core.Validation { message: "invalid --listen host '${host}'", hint: "Each IPv4 octet must be 0..255" })
+    }
+    let d = match parse_octet(parts[3].clone()) {
+        .Some(v) => v
+        .None => return Result.Err(todo.core.Validation { message: "invalid --listen host '${host}'", hint: "Each IPv4 octet must be 0..255" })
+    }
+    let addr = (a << 24) | (b << 16) | (c << 8) | d
+    Result.Ok(ListenAddr { addr, port, host: "${a}.${b}.${c}.${d}" })
+}
+
+pub fn cmd_serve(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let listen = ctx.p.value("--listen") ?? "127.0.0.1:8013"
+    let bind = match parse_listen(listen) {
+        .Ok { value } => value
+        .Err { error } => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, error.message.clone(), error.hint.clone())),
+    }
+    let state = todo.store.open_db(ctx.db_path) ?? return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "cannot open database '${ctx.db_path}'", ""))
+    defer todo.store.release_db_state(move state)
+    let web_dir = ctx.p.value("--web-dir")
+    let secure_cookies = ctx.p.has("--secure-cookies")
+    let http_config = todo.transport.HttpAppConfig { web_dir: web_dir, secure_cookies: secure_cookies }
+    provide { todo.store.Memory, todo.store.Sqlite(state), todo.store.PolicyGuard, todo.transport.HttpApp(http_config) } {
+        let listener = http.listen_on(bind.addr, bind.port) ?? return 1
+        defer { std.sys.Net.close(move listener) ?? () }
+        let sigs = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? return 1
+        defer { std.sys.Signals.close(move sigs) ?? () }
+        std.sys.Stdio.eprintln("todo serve listening on ${bind.host}:${bind.port} db=${ctx.db_path}")
+        try {
+            http.serve_on_signals(listener, sigs, http.ServeOptions {}, { _ms => http.TickAction.Continue })?
+        } catch {
+            _ => return 1
+        }
+        0
+    }
+}

@@ -1,0 +1,572 @@
+/// JSON DTOs mirroring `todo serve` HTTP payloads 1:1, plus the strict partial PATCH builder.
+namespace todo.web
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BoardPolicy {
+    Default
+    Outreach
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColumnKind {
+    Active
+    InProgress
+    WaitingHuman
+    Waiting
+    Replied
+    Parked
+    Done
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AssigneeKind {
+    Any
+    Human
+    Agent
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CommentKind {
+    Note
+    Handoff
+    Decision
+    Artifact
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ErrorCode {
+    Internal
+    AuthFailed
+    PolicyDenied
+    NotFound
+    Validation
+    GateRejected
+    BurstExceeded
+    CycleDetected
+    NetworkError
+    Conflict
+    LeaseHeld
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorEnvelope {
+    pub code: ErrorCode = .Internal
+    pub message: str = ""
+    pub retryable: bool = false
+    pub hint: str = ""
+    pub details_json: str = "{}"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthMeResp {
+    pub actor_id: str = ""
+    pub is_human: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Tag {
+    pub name: str = ""
+    pub color: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub id: str = ""
+    pub text: str = ""
+    pub done: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HandoffPrompt {
+    pub ask: str = ""
+    pub kind: str = ""
+    pub options: Vec<str> = []
+    pub artifacts: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimInfo {
+    pub actor: str = ""
+    pub run_id: Option<str> = .None
+    pub expires_unix: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Board {
+    pub id: u64 = 0
+    pub slug: str = ""
+    pub title: str = ""
+    pub policy: BoardPolicy = .Default
+    pub wip_limit: Option<u64> = .None
+    pub human_only_cols: Vec<str> = []
+    pub position: f64 = 0.0
+    pub archived: bool = false
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Column {
+    pub id: u64 = 0
+    pub board_id: u64 = 0
+    pub slug: str = ""
+    pub title: str = ""
+    pub kind: ColumnKind = .Active
+    pub is_default: bool = false
+    pub position: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardSummary {
+    pub id: u64 = 0
+    pub board_slug: str = ""
+    pub column_slug: str = ""
+    pub column_kind: ColumnKind = .Active
+    pub external_key: Option<str> = .None
+    pub title: str = ""
+    pub tags: Vec<Tag> = []
+    pub starred: bool = false
+    pub due_at: Option<str> = .None
+    pub rank: f64 = 0.0
+    pub version: u64 = 0
+    pub assignee_kind: AssigneeKind = .Any
+    pub needs_human: bool = false
+    pub claim: Option<ClaimInfo> = .None
+    pub blocked_by: Vec<u64> = []
+    pub steps_done: u64 = 0
+    pub steps_total: u64 = 0
+    pub updated_by: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Card {
+    pub id: u64 = 0
+    pub board_id: u64 = 0
+    pub column_id: u64 = 0
+    pub external_key: Option<str> = .None
+    pub title: str = ""
+    pub body_md: str = ""
+    pub steps: Vec<Step> = []
+    pub tags: Vec<Tag> = []
+    pub meta_json: str = "{}"
+    pub starred: bool = false
+    pub due_at: Option<str> = .None
+    pub rank: f64 = 0.0
+    pub version: u64 = 0
+    pub assignee_kind: AssigneeKind = .Any
+    pub needs_human: bool = false
+    pub human_prompt: Option<HandoffPrompt> = .None
+    pub claim_actor: Option<str> = .None
+    pub claim_run_id: Option<str> = .None
+    pub claim_expires_at: Option<i64> = .None
+    pub created_by: str = ""
+    pub updated_by: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub closed_at: Option<str> = .None
+    pub deleted_at: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Comment {
+    pub id: u64 = 0
+    pub card_id: u64 = 0
+    pub actor: str = ""
+    pub kind: CommentKind = .Note
+    pub body_md: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardDetail {
+    pub card: Card
+    pub board_slug: str = ""
+    pub column_slug: str = ""
+    pub column_kind: ColumnKind = .Active
+    pub comments: Vec<Comment> = []
+    pub blocked_by: Vec<u64> = []
+    pub blocks: Vec<u64> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    pub id: u64 = 0
+    pub board_id: u64 = 0
+    pub board_slug: str = ""
+    pub card_id: Option<u64> = .None
+    pub external_key: Option<str> = .None
+    pub kind: str = ""
+    pub actor: str = ""
+    pub run_id: Option<str> = .None
+    pub reason: str = ""
+    pub idempotency_key: Option<str> = .None
+    pub from_col: Option<str> = .None
+    pub to_col: Option<str> = .None
+    pub to_kind: Option<str> = .None
+    pub before_version: Option<u64> = .None
+    pub after_version: Option<u64> = .None
+    pub before_json: Option<str> = .None
+    pub after_json: Option<str> = .None
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardSummary {
+    pub board: Board
+    pub columns: Vec<Column> = []
+    pub open_count: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardSnapshot {
+    pub board: Board
+    pub columns: Vec<Column> = []
+    pub cards: Vec<CardSummary> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxDigestItem {
+    pub actor: str = ""
+    pub moved: u64 = 0
+    pub handoffs: u64 = 0
+    pub patches: u64 = 0
+    pub conflicts: u64 = 0
+    pub burst_trips: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxBriefing {
+    pub needs_human: Vec<CardSummary> = []
+    pub morning_plate: Vec<CardSummary> = []
+    pub agent_digest: Vec<InboxDigestItem> = []
+}
+
+// ── Request bodies ───────────────────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json)
+pub struct AuthSessionBody {
+    pub token: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MoveReqBody {
+    pub column: str = ""
+    pub rank: Option<f64> = .None
+    pub expect_version: Option<u64> = .None
+    pub reason: str = ""
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApproveReqBody {
+    pub note: str = ""
+    pub choice: str = ""
+    pub to_col: Option<str> = .None
+    pub expect_version: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommentReqBody {
+    pub body_md: str = ""
+    pub kind: CommentKind = .Note
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpsertCardBody {
+    pub title: str = ""
+    pub column: Option<str> = .None
+    pub body_md: str = ""
+    pub steps: Vec<Step> = []
+    pub tags: Vec<Tag> = []
+    pub meta_json: str = "{}"
+    pub due_at: Option<str> = .None
+    pub starred: bool = false
+    pub assignee_kind: AssigneeKind = .Any
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnSpec {
+    pub slug: str = ""
+    pub title: str = ""
+    pub kind: ColumnKind = .Active
+    pub is_default: bool = false
+    pub position: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnsureBoardBody {
+    pub slug: str = ""
+    pub title: str = ""
+    pub policy: BoardPolicy = .Default
+    pub wip_limit: Option<u64> = .None
+    pub human_only_cols: Vec<str> = []
+    pub columns: Vec<ColumnSpec> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TidyReqBody {
+    pub older_than_days: u64 = 14
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RollbackReqBody {
+    pub actor: str = ""
+    pub since: str = ""
+    pub dry_run: bool = false
+}
+
+/// Mirrors `todo.transport.DepBody` (`POST /api/cards/{id}/deps`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct DepReqBody {
+    pub blocked_by_id: u64 = 0
+    pub remove: bool = false
+}
+
+// ── Strict partial PATCH builder ──────────────────────────────────────────────
+// A PATCH body carries ONLY the keys the caller set. body_md, due_at and title are
+// never implied, so a step toggle can never wipe the card body.
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    let hex = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
+        else if b == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
+        else if b == 10u8 { out.push_byte(92u8); out.push_byte('n') }
+        else if b == 13u8 { out.push_byte(92u8); out.push_byte('r') }
+        else if b == 9u8 { out.push_byte(92u8); out.push_byte('t') }
+        else if b < 32u8 {
+            out.push_byte(92u8)
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// One `"key":value` pair with an already-encoded JSON value.
+pub fn field_raw(key: str, raw_json: str) -> str {
+    "${json_quote(key)}:${raw_json}"
+}
+
+pub fn field_str(key: str, val: str) -> str {
+    "${json_quote(key)}:${json_quote(val)}"
+}
+
+pub fn field_u64(key: str, val: u64) -> str {
+    "${json_quote(key)}:${val}"
+}
+
+pub fn field_bool(key: str, val: bool) -> str {
+    let raw = if val { "true" } else { "false" }
+    field_raw(key, raw)
+}
+
+/// Builds a JSON object from encoded fields, in the order given.
+pub fn patch_join(fields: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(2u64 + fields.len() * 16u64)
+    out.push_byte('{')
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(fields[i])
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_steps(steps: Vec<Step>) -> str {
+    std.json.encode(steps)
+}
+
+/// `{"steps":[...]}` — the ONLY key sent, so body_md/due_at/title stay untouched.
+pub fn patch_steps(steps: Vec<Step>) -> str {
+    patch_join([field_raw("steps", encode_steps(steps))])
+}
+
+pub fn patch_starred(val: bool) -> str {
+    patch_join([field_bool("starred", val)])
+}
+
+/// Emits the server's `PatchOpt<str>` wire form: `"Clear"` or `{"Set":{"value":...}}`.
+pub fn patch_due(due: Option<str>) -> str {
+    match due {
+        .Some(v) => patch_join([field_raw("due_at", "{\"Set\":{\"value\":${json_quote(v)}}}")])
+        .None => patch_join([field_raw("due_at", "\"Clear\"")])
+    }
+}
+
+/// Joins optional edits into one PATCH body, sending only what the caller listed.
+pub fn patch_edits(title: Option<str>, body_md: Option<str>, due_at: Option<Option<str>>, expect_version: Option<u64>) -> str {
+    patch_edits_full(title, body_md, due_at, .None, .None, .None, expect_version)
+}
+
+/// Wire spelling of an assignee kind (matches the JSON DTO enum).
+pub fn assignee_wire(k: AssigneeKind) -> str {
+    match k {
+        .Any => "Any"
+        .Human => "Human"
+        .Agent => "Agent"
+    }
+}
+
+pub fn parse_assignee(raw: str) -> AssigneeKind {
+    let t = raw.trim()
+    if std.text.eq_ignore_ascii_case(t, "Human") { .Human }
+    else if std.text.eq_ignore_ascii_case(t, "Agent") { .Agent }
+    else { .Any }
+}
+
+/// `{"assignee_kind":"Human"}` — the ONLY key sent.
+pub fn patch_assignee(kind: AssigneeKind) -> str {
+    patch_join([field_raw("assignee_kind", json_quote(assignee_wire(kind)))])
+}
+
+/// `{"rank":1.5}` — the ONLY key sent.
+pub fn patch_rank(rank: f64) -> str {
+    patch_join([field_raw("rank", "${rank}")])
+}
+
+/// Like `patch_edits`, but also carries optional tags, rank and assignee (raw already-encoded values).
+pub fn patch_edits_full(title: Option<str>, body_md: Option<str>, due_at: Option<Option<str>>, tags_json: Option<str>, rank_json: Option<str>, assignee_kind: Option<AssigneeKind>, expect_version: Option<u64>) -> str {
+    let fields: Vec<str> = []
+    match title {
+        .Some(v) => fields.push(field_str("title", v))
+        .None => ()
+    }
+    match body_md {
+        .Some(v) => fields.push(field_str("body_md", v))
+        .None => ()
+    }
+    match due_at {
+        .Some(.Some(v)) => fields.push(field_raw("due_at", "{\"Set\":{\"value\":${json_quote(v)}}}"))
+        .Some(.None) => fields.push(field_raw("due_at", "\"Clear\""))
+        .None => ()
+    }
+    match tags_json {
+        .Some(v) => fields.push(field_raw("tags", v))
+        .None => ()
+    }
+    match rank_json {
+        .Some(v) => fields.push(field_raw("rank", v))
+        .None => ()
+    }
+    match assignee_kind {
+        .Some(k) => fields.push(field_str("assignee_kind", assignee_wire(k)))
+        .None => ()
+    }
+    match expect_version {
+        .Some(v) => fields.push(field_u64("expect_version", v))
+        .None => ()
+    }
+    patch_join(fields)
+}
+
+/// Keeps the old color for any tag name that already existed, so edits never lose color.
+pub fn reconcile_tag_colors(old: Vec<Tag>, next: Vec<Tag>) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for i in 0..next.len() {
+        let color = next[i].color.clone()
+        if color.is_empty() {
+            for j in 0..old.len() {
+                if old[j].name == next[i].name && !old[j].color.is_empty() {
+                    color = old[j].color.clone()
+                }
+            }
+        }
+        out.push(Tag { name: next[i].name.clone(), color })
+    }
+    out
+}
+
+/// True when two tag lists have the same names and colors in the same order.
+pub fn tags_equal(a: Vec<Tag>, b: Vec<Tag>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].color != b[i].color { return false }
+    }
+    true
+}
+
+/// Parses a comma-separated tag list into `Tag` values (colors come from the server).
+pub fn parse_tags_csv(raw: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for part in raw.split(",") {
+        let name = part.trim().clone()
+        if !name.is_empty() {
+            let seen = false
+            for j in 0..out.len() {
+                if out[j].name == name { seen = true }
+            }
+            if !seen { out.push(Tag { name, color: "" }) }
+        }
+    }
+    out
+}
+
+/// Canonical CSV form of a tag list, for edit-mode text fields.
+pub fn tags_to_csv(tags: Vec<Tag>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tags.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(tags[i].name.clone())
+    }
+    out.to_str() ?? ""
+}
+
+// ── meta_json link extraction ─────────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json)
+pub struct MetaRaw {
+    pub job_url: Option<str> = .None
+    pub contact_url: Option<str> = .None
+    pub proof_url: Option<str> = .None
+    pub resume_url: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct MetaLink {
+    pub key: str
+    pub label: str
+    pub url: str
+}
+
+priv fn meta_push(mut out: Vec<MetaLink>, key: str, label: str, raw: Option<str>) {
+    match raw {
+        .Some(u) => {
+            let t = u.trim()
+            if !t.is_empty() {
+                match web.SafeUrl.parse(t.clone()) {
+                    .Some(safe) => out.push(MetaLink { key: key.clone(), label: label.clone(), url: safe.as_str().to_owned() })
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Reads the four known link keys from `meta_json`. Bad or non-object JSON yields no links.
+pub fn extract_meta_links(meta_json: str) -> Vec<MetaLink> {
+    let out: Vec<MetaLink> = []
+    if meta_json.trim().is_empty() { return out }
+    let parsed: Option<MetaRaw> = try {
+        .Some(std.json.decode<MetaRaw>(meta_json)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(m) = parsed else { return out }
+    meta_push(mut out, "job_url", "Role", m.job_url)
+    meta_push(mut out, "contact_url", "Contact", m.contact_url)
+    meta_push(mut out, "proof_url", "Proof", m.proof_url)
+    meta_push(mut out, "resume_url", "Resume", m.resume_url)
+    out
+}

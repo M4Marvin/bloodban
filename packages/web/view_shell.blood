@@ -1,0 +1,425 @@
+/// Shell: auth checking/lock screen, sidebar, mobile header, drawer, toast banner.
+namespace todo.web
+
+pub fn draw_root(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(if s.auth == .Locked { "app app--lock" } else { "app" })
+        v.attr("data-shell", "todo")
+        match s.auth {
+            .Checking => draw_checking(mut v),
+            .Locked => {
+                v.div { v =>
+                    v.class("app__center")
+                    draw_lock(s, mut v)
+                }
+            }
+            .Authed => draw_authed(s, mut v),
+        }
+    }
+}
+
+priv fn draw_checking(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("app__center")
+        v.div { v =>
+            v.class("lock")
+            ds_skeleton_inbox(mut v)
+        }
+    }
+}
+
+pub fn draw_lock(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("lock")
+        v.div { v =>
+            v.class("lock__head")
+            v.div { v =>
+                v.class("brand-badge")
+                ds_brand_mark(18, mut v)
+            }
+            v.h1 { v =>
+                v.class("lock__brand")
+                v.text("todo")
+            }
+            v.p { v =>
+                v.class("lock__sub")
+                v.text("Sign in with your human API token.")
+            }
+        }
+        v.form { v =>
+            v.class("lock__form")
+            v.on_submit(.LoginSubmit)
+            v.label { v =>
+                v.class("field")
+                v.text("Human API token")
+                v.input { v =>
+                    v.class("input")
+                    v.name_attr("token")
+                    v.type_attr("password")
+                    v.attr("autocomplete", "current-password")
+                    v.prop_str("value", s.login_token)
+                    v.on_input(.LoginTokenInput)
+                }
+            }
+            if !s.login_error.is_empty() {
+                v.p { v =>
+                    v.class("error")
+                    v.role("alert")
+                    v.text(s.login_error.clone())
+                }
+            }
+            ds_submit_btn(.Primary, .Md, "Unlock", .None, mut v)
+        }
+        v.p { v =>
+            v.class("muted lock__note")
+            v.text("Human token only. No signup.")
+        }
+    }
+}
+
+priv fn needs_count(s: State) -> u64 {
+    match s.inbox {
+        .Some(b) => b.needs_human.len()
+        .None => 0u64
+    }
+}
+
+/// First ASCII letter of the actor name after any `kind:` prefix, upper-cased.
+priv fn actor_initials(actor: str) -> str {
+    let a = actor.clone()
+    let at = std.text.rfind(a, ":") ?? a.len()
+    let name = if at < a.len() { a[(at + 1u64)..a.len()].clone() } else { a.clone() }
+    if name.len() == 0u64 { return "?" }
+    let b = name.byte(0)
+    if b == 0u8 || b >= 128u8 { return "?" }
+    let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    let out = std.text.with_capacity(1u64)
+    std.text.push_byte(mut out, up)
+    out
+}
+
+priv fn board_pal_class(s: State, slug: str) -> str {
+    for i in 0..s.boards.len() {
+        if s.boards[i].board.slug == slug {
+            let k = i % 8u64
+            return "nav__square pal-${k}"
+        }
+    }
+    "nav__square pal-0"
+}
+
+priv fn mobile_title(s: State) -> str {
+    if s.route == .Board && !s.active_board_slug.is_empty() {
+        board_title_of_slug(s, s.active_board_slug.clone())
+    } else {
+        "Inbox".clone()
+    }
+}
+
+priv fn draw_authed(s: State, mut v: web.View<Msg>) {
+    if s.mobile_drawer_open {
+        v.div { v =>
+            v.class("drawer-backdrop")
+            v.on_click(.CloseDrawer)
+        }
+    }
+    if s.mobile_switcher_open {
+        v.div { v =>
+            v.class("switcher-scrim")
+            v.on_click(.ToggleMobileSwitcher)
+        }
+    }
+    v.div { v =>
+        v.class("shell")
+        draw_sidebar(s, mut v)
+        v.main_el { v =>
+            v.class("main")
+            draw_mobile_head(s, mut v)
+            v.div { v =>
+                v.class("content")
+                if s.route == .Inbox { draw_inbox(s, mut v) } else { draw_board(s, mut v) }
+            }
+        }
+    }
+    if s.toast is .Some(t) {
+        draw_toast(t, mut v)
+    }
+    match s.modal {
+        .Some(m) => draw_modal(s, m, mut v),
+        .None => ()
+    }
+    if s.dialog is .Some(d) {
+        draw_dialog(s, d, mut v)
+    }
+}
+
+priv fn draw_mobile_head(s: State, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("mobile-head")
+        v.button { v =>
+            v.class("mh-btn")
+            v.type_attr("button")
+            v.aria_label("Open navigation")
+            v.on_click(.ToggleDrawer)
+            ds_icon_menu(16, mut v)
+        }
+        v.div { v =>
+            v.class("switcher")
+            v.button { v =>
+                v.class("switcher__btn")
+                v.type_attr("button")
+                v.aria_label("Switch board")
+                v.attr("aria-expanded", if s.mobile_switcher_open { "true" } else { "false" })
+                v.on_click(.ToggleMobileSwitcher)
+                if s.route == .Board && !s.active_board_slug.is_empty() {
+                    v.span { v => v.class(board_pal_class(s, s.active_board_slug.clone())) }
+                } else {
+                    ds_icon_inbox(14, mut v)
+                }
+                v.span { v =>
+                    v.class("switcher__label")
+                    v.text(mobile_title(s))
+                }
+                ds_icon_chevron_down(14, mut v)
+            }
+            if s.mobile_switcher_open { draw_switcher_menu(s, mut v) }
+        }
+        v.div { v =>
+            v.class("mh-right")
+            v.button { v =>
+                v.class("mh-btn")
+                v.type_attr("button")
+                v.aria_label("Search cards")
+                v.on_click(.CmdKOpen)
+                ds_icon_search(16, mut v)
+            }
+            v.button { v =>
+                v.class("mh-new")
+                v.type_attr("button")
+                v.on_click(.OpenNewCard)
+                ds_icon_plus(14, mut v)
+                v.span { v => v.text("New") }
+            }
+        }
+    }
+}
+
+priv fn draw_switcher_menu(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("switcher__menu")
+        v.attr("role", "menu")
+        v.button { v =>
+            v.class(if s.route == .Inbox { "switcher__item is-active" } else { "switcher__item" })
+            v.type_attr("button")
+            v.on_click(.GoInbox)
+            ds_icon_inbox(14, mut v)
+            v.span { v => v.class("switcher__text"); v.text("Inbox") }
+        }
+        for i in 0..s.boards.len() {
+            let b = s.boards[i]
+            let active = s.route == .Board && s.active_board_slug == b.board.slug
+            v.button { v =>
+                v.key("msw-${b.board.slug}")
+                v.class(if active { "switcher__item is-active" } else { "switcher__item" })
+                v.type_attr("button")
+                v.on_click(.GoBoard(b.board.id))
+                v.span { v => v.class("nav__square pal-${i % 8u64}") }
+                v.span { v => v.class("switcher__text"); v.text(b.board.title.clone()) }
+            }
+        }
+        v.button { v =>
+            v.class("switcher__item switcher__item--new")
+            v.type_attr("button")
+            v.on_click(.OpenNewBoard)
+            ds_icon_plus(14, mut v)
+            v.span { v => v.class("switcher__text"); v.text("New board") }
+        }
+    }
+}
+
+priv fn draw_toast(t: Toast, mut v: web.View<Msg>) {
+    let cls = match t.kind {
+        .Error => "toast is-error"
+        .Ok => "toast is-ok"
+        .Info => "toast"
+    }
+    v.div { v =>
+        v.class(cls)
+        v.role("status")
+        v.span { v => v.text(t.text.clone()) }
+        match t.action_label {
+            .Some(label) => {
+                match t.action_msg {
+                    .Some(msg) => {
+                        ds_btn(.Primary, .Sm, label, .None, msg, mut v)
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        ds_btn(.Ghost, .Sm, "Dismiss", .None, .DismissToast, mut v)
+    }
+}
+
+priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
+    let compact = s.sidebar_collapsed && !s.mobile_drawer_open
+    let aside_cls = if compact {
+        "sidebar is-collapsed"
+    } else if s.mobile_drawer_open {
+        "sidebar is-open"
+    } else {
+        "sidebar"
+    }
+    v.aside { v =>
+        v.class(aside_cls)
+        v.aria_label("Sidebar")
+        v.div { v =>
+            v.class("sidebar__brand")
+            v.button { v =>
+                v.class("brand-badge")
+                v.type_attr("button")
+                v.aria_label("todo inbox")
+                v.on_click(.GoInbox)
+                ds_brand_mark(18, mut v)
+            }
+            v.span { v =>
+                v.class("brand__word")
+                v.text("todo")
+            }
+            v.button { v =>
+                v.class("iconbtn iconbtn--sm")
+                v.type_attr("button")
+                v.aria_label(if compact { "Expand sidebar" } else { "Collapse sidebar" })
+                v.title_attr(if compact { "Expand sidebar" } else { "Collapse sidebar" })
+                v.on_click(.ToggleSidebar)
+                if compact { ds_icon_panel_open(14, mut v) } else { ds_icon_panel_close(14, mut v) }
+            }
+        }
+        v.div { v =>
+            v.class("sidebar__search")
+            v.button { v =>
+                v.class("search-trigger")
+                v.type_attr("button")
+                v.aria_label("Search cards")
+                v.title_attr("Search cards")
+                v.on_click(.CmdKOpen)
+                ds_icon_search(14, mut v)
+                v.span { v => v.class("search-trigger__label"); v.text("Search") }
+                ds_kbd("⌘K", mut v)
+                ds_kbd("/", mut v)
+            }
+        }
+        v.div { v =>
+            v.class("sidebar__body")
+            v.nav { v =>
+                v.class("nav")
+                v.aria_label("Workspace views")
+                v.button { v =>
+                    v.key("nav-inbox")
+                    let active = s.route == .Inbox
+                    v.class(if active { "nav__link is-active" } else { "nav__link" })
+                    v.type_attr("button")
+                    v.on_click(.GoInbox)
+                    ds_icon_inbox(14, mut v)
+                    v.span { v => v.class("nav__text"); v.text("Inbox") }
+                    let n = needs_count(s)
+                    if n > 0u64 {
+                        v.span { v =>
+                            v.class("nav__count nav__count--amber")
+                            v.text("${n}")
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("sidebar__labelrow")
+                    v.span { v => v.class("sidebar__label"); v.text("Boards") }
+                    v.button { v =>
+                        v.class("sidebar__new")
+                        v.type_attr("button")
+                        v.aria_label("New Board")
+                        v.title_attr("New Board")
+                        v.on_click(.OpenNewBoard)
+                        ds_icon_plus(12, mut v)
+                    }
+                }
+                for i in 0..s.boards.len() {
+                    let b = s.boards[i]
+                    v.button { v =>
+                        v.key("nav-${b.board.slug}")
+                        let active = s.route == .Board && s.active_board_slug == b.board.slug
+                        v.class(if active { "nav__link is-active" } else { "nav__link" })
+                        v.type_attr("button")
+                        v.on_click(.GoBoard(b.board.id))
+                        if b.board.policy == .Outreach { v.title_attr("Board policy: outreach") }
+                        v.span { v => v.class("nav__square pal-${i % 8u64}") }
+                        v.span { v => v.class("nav__text"); v.text(b.board.title.clone()) }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("sidebar__foot")
+            if !compact {
+                v.div { v =>
+                    v.class("sidebar__theme")
+                    v.attr("role", "group")
+                    v.aria_label("Theme")
+                    let dark_active = s.theme == .Dark
+                    v.button { v =>
+                        v.class(if dark_active { "theme-seg is-active" } else { "theme-seg" })
+                        v.type_attr("button")
+                        v.attr("aria-pressed", if dark_active { "true" } else { "false" })
+                        if dark_active {
+                            v.bool_attr("disabled", true)
+                        } else {
+                            v.on_click(.ToggleTheme)
+                        }
+                        ds_icon_moon(12, mut v)
+                        v.span { v => v.text("Dark") }
+                    }
+                    v.button { v =>
+                        v.class(if dark_active { "theme-seg" } else { "theme-seg is-active" })
+                        v.type_attr("button")
+                        v.attr("aria-pressed", if dark_active { "false" } else { "true" })
+                        if dark_active {
+                            v.on_click(.ToggleTheme)
+                        } else {
+                            v.bool_attr("disabled", true)
+                        }
+                        ds_icon_sun(12, mut v)
+                        v.span { v => v.text("Light") }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("sidebar__account")
+                v.span { v =>
+                    v.class("av")
+                    v.attr("aria-hidden", "true")
+                    v.text(actor_initials(s.actor))
+                }
+                v.span { v =>
+                    v.class("acct__name")
+                    v.text(s.actor.clone())
+                }
+                v.button { v =>
+                    v.class("foot-btn")
+                    v.type_attr("button")
+                    v.aria_label("Shortcuts")
+                    v.title_attr("Shortcuts")
+                    v.on_click(.ShortcutsOpen)
+                    ds_icon_help(14, mut v)
+                }
+                v.button { v =>
+                    v.class("foot-btn")
+                    v.type_attr("button")
+                    v.aria_label("Sign out")
+                    v.title_attr("Sign out")
+                    v.on_click(.Logout)
+                    ds_icon_logout(14, mut v)
+                }
+            }
+        }
+    }
+}

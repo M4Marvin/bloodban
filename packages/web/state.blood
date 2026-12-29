@@ -1,0 +1,948 @@
+/// App state, routes, dialogs, filters and messages for the todo SPA (pure data, wasm32-clean).
+namespace todo.web
+
+@derive(Copy, Eq, Show)
+pub enum AuthPhase {
+    Checking
+    Locked
+    Authed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Route {
+    Inbox
+    Board
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    Kanban
+    List
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Info
+    Ok
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Dark
+    Light
+}
+
+pub fn theme_wire(t: Theme) -> str {
+    match t {
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Toast {
+    pub kind: ToastKind
+    pub text: str
+    pub action_label: Option<str>
+    pub action_msg: Option<Msg>
+}
+
+/// A card moved optimistically; Undo posts a move back to `prev_col_slug`.
+@derive(Eq, Show)
+pub struct LastMove {
+    pub card_id: u64
+    pub prev_col_slug: str
+    pub prev_col_kind: ColumnKind
+}
+
+/// A soft delete waiting on its 5.5s Undo window before the DELETE is sent.
+@derive(Eq, Show)
+pub struct PendingDelete {
+    pub card_id: u64
+    pub seq: u64
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct StepRollback {
+    pub card_id: u64
+    pub steps: Vec<Step>
+}
+
+@derive(Copy, Eq, Show)
+pub struct StarRollback {
+    pub card_id: u64
+    pub prev: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct RankRollback {
+    pub card_id: u64
+    pub prev_rank: f64
+}
+
+/// One measured element rect from `HostEvent.MeasureAll` (`left,top,width,height,id`).
+@derive(Eq, Show)
+pub struct DragRect {
+    pub id: str
+    pub left: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Effect-table tags for drag measurement requests.
+@derive(Copy, Eq, Show)
+pub enum DragReqTag {
+    DragCols
+    DragCards
+}
+
+/// Route decoded from `location.pathname` (or a `popstate` payload) on boot / history nav.
+@derive(Eq, Show)
+pub struct DesiredRoute {
+    pub route: Route
+    pub board_slug: str
+    pub card_id: Option<u64>
+    pub has_target: bool
+}
+
+@derive(Eq, Show)
+pub struct CmdKItem {
+    pub label: str
+    pub hint: str
+    pub msg: Msg
+}
+
+@derive(Eq, Show)
+pub struct ColRef {
+    pub slug: str
+    pub kind: ColumnKind
+}
+
+@derive(Eq, Show)
+pub struct Filters {
+    pub search_q: str
+    pub only_needs_human: bool
+    pub only_starred: bool
+    pub only_claimed: bool
+    pub include_done: bool
+    pub filter_tag: str
+    pub collapsed_cols: Vec<str>
+}
+
+pub fn Filters.new() -> Filters {
+    Filters {
+        search_q: ""
+        only_needs_human: false
+        only_starred: false
+        only_claimed: false
+        include_done: false
+        filter_tag: ""
+        collapsed_cols: []
+    }
+}
+
+@derive(Eq, Show)
+pub struct DialogState {
+    pub card_id: u64
+    pub card: Option<CardDetail>
+    pub loading: bool
+    pub error: str
+    pub editing: bool
+    pub edit_title: str
+    pub edit_body: str
+    pub edit_due: str
+    pub edit_rank: str
+    pub edit_tags: str
+    pub edit_tags_list: Vec<Tag>
+    pub edit_tag_draft: str
+    pub edit_tag_color: str
+    pub assignee_kind: AssigneeKind
+    pub dep_draft: str
+    pub step_draft: str
+    pub comment_draft: str
+    pub approve_note: str
+    pub approve_choice: str
+    pub move_menu_open: bool
+    pub deps_open: bool
+    pub copied_block_idx: Option<u32>
+}
+
+pub fn DialogState.new(id: u64) -> DialogState {
+    DialogState {
+        card_id: id
+        card: .None
+        loading: true
+        error: ""
+        editing: false
+        edit_title: ""
+        edit_body: ""
+        edit_due: ""
+        edit_rank: ""
+        edit_tags: ""
+        edit_tags_list: []
+        edit_tag_draft: ""
+        edit_tag_color: "blue"
+        assignee_kind: .Any
+        dep_draft: ""
+        step_draft: ""
+        comment_draft: ""
+        approve_note: ""
+        approve_choice: ""
+        move_menu_open: false
+        deps_open: false
+        copied_block_idx: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct NewCardForm {
+    pub title: str
+    pub body_md: str
+    pub column: str
+    pub external_key: str
+    pub due_at: str
+    pub starred: bool
+    pub assignee_kind: AssigneeKind
+}
+
+@derive(Eq, Show)
+pub struct NewBoardForm {
+    pub slug: str
+    pub title: str
+    pub policy: BoardPolicy
+}
+
+@derive(Eq, Show)
+pub struct HandoffDraft {
+    pub card_id: u64
+    pub note: str
+    pub choice: str
+}
+
+@derive(Eq, Show)
+pub struct RollbackForm {
+    pub actor: str
+    pub since: str
+    pub dry_run: bool
+}
+
+@derive(Eq, Show)
+pub enum Modal {
+    NewCard(NewCardForm)
+    NewBoard(NewBoardForm)
+    Rollback(RollbackForm)
+    CmdK
+    Shortcuts
+}
+
+pub fn NewCardForm.new() -> NewCardForm {
+    NewCardForm { title: "", body_md: "", column: "", external_key: "", due_at: "", starred: false, assignee_kind: .Any }
+}
+
+pub fn NewBoardForm.new() -> NewBoardForm {
+    NewBoardForm { slug: "", title: "", policy: .Default }
+}
+
+pub fn RollbackForm.new() -> RollbackForm {
+    RollbackForm { actor: "", since: "", dry_run: false }
+}
+
+pub struct State {
+    pub auth: AuthPhase
+    pub actor: str
+    pub login_token: str
+    pub login_error: str
+    pub route: Route
+    pub view_mode: ViewMode
+    pub sidebar_collapsed: bool
+    pub mobile_drawer_open: bool
+    pub mobile_switcher_open: bool
+    pub boards: Vec<BoardSummary>
+    pub active_board_slug: str
+    pub snapshot: Option<BoardSnapshot>
+    pub board_events: Vec<Event>
+    pub inbox: Option<InboxBriefing>
+    pub inbox_details: Vec<CardDetail>
+    pub inbox_drafts: Vec<HandoffDraft>
+    pub inbox_events: Vec<Event>
+    pub filters: Filters
+    pub dialog: Option<DialogState>
+    pub modal: Option<Modal>
+    pub toast: Option<Toast>
+    pub toast_seq: u64
+    pub pending_reqs: web.EffectTable<ReqTag>
+    pub loading: bool
+    pub error: str
+    pub pending_board_slug: str
+    pub next_card_seq: u64
+    pub now_ms: f64
+    pub theme: Theme
+    pub theme_overridden: bool
+    pub tab_visible: bool
+    pub auto_timer_id: u32
+    pub clock_timer_id: u32
+    pub location_req_id: u32
+    pub last_move: Option<LastMove>
+    pub pending_delete: Option<PendingDelete>
+    pub next_delete_seq: u64
+    pub step_rollback: Option<StepRollback>
+    pub star_rollback: Option<StarRollback>
+    pub rank_rollback: Option<RankRollback>
+    pub quick_add_col: Option<u32>
+    pub quick_add_title: str
+    pub plate_copied_id: Option<u64>
+    pub cmdk_query: str
+    pub cmdk_sel: u32
+    pub desired_route: Option<DesiredRoute>
+    pub boards_loaded: bool
+    // pointer drag state
+    pub drag_card_id: Option<u64>
+    pub drag_pid: u32
+    pub drag_origin_col: str
+    pub drag_start_x: f64
+    pub drag_start_y: f64
+    pub drag_offset_x: f64
+    pub drag_offset_y: f64
+    pub drag_card_w: f64
+    pub drag_client_x: f64
+    pub drag_client_y: f64
+    pub drag_active: bool
+    pub drag_over_col: str
+    pub drag_insert_idx: i32
+    pub drag_col_rects: Vec<DragRect>
+    pub drag_card_rects: Vec<DragRect>
+    pub drag_suppress_click: bool
+    pub drag_suppress_card_id: Option<u64>
+    pub drag_reqs: web.EffectTable<DragReqTag>
+}
+
+pub fn State.new() -> State {
+    State {
+        auth: .Checking
+        actor: ""
+        login_token: ""
+        login_error: ""
+        route: .Inbox
+        view_mode: .Kanban
+        sidebar_collapsed: false
+        mobile_drawer_open: false
+        mobile_switcher_open: false
+        boards: []
+        active_board_slug: ""
+        snapshot: .None
+        board_events: []
+        inbox: .None
+        inbox_details: []
+        inbox_drafts: []
+        inbox_events: []
+        filters: Filters.new()
+        dialog: .None
+        modal: .None
+        toast: .None
+        toast_seq: 0u64
+        pending_reqs: web.EffectTable.new<ReqTag>()
+        loading: false
+        error: ""
+        pending_board_slug: ""
+        next_card_seq: 1u64
+        now_ms: 0.0
+        theme: .Dark
+        theme_overridden: false
+        tab_visible: true
+        auto_timer_id: 0u32
+        clock_timer_id: 0u32
+        location_req_id: 0u32
+        last_move: .None
+        pending_delete: .None
+        next_delete_seq: 1u64
+        step_rollback: .None
+        star_rollback: .None
+        rank_rollback: .None
+        quick_add_col: .None
+        quick_add_title: ""
+        plate_copied_id: .None
+        cmdk_query: ""
+        cmdk_sel: 0u32
+        desired_route: .None
+        boards_loaded: false
+        drag_card_id: .None
+        drag_pid: 0u32
+        drag_origin_col: ""
+        drag_start_x: 0.0
+        drag_start_y: 0.0
+        drag_offset_x: 0.0
+        drag_offset_y: 0.0
+        drag_card_w: 0.0
+        drag_client_x: 0.0
+        drag_client_y: 0.0
+        drag_active: false
+        drag_over_col: ""
+        drag_insert_idx: -1i32
+        drag_col_rects: []
+        drag_card_rects: []
+        drag_suppress_click: false
+        drag_suppress_card_id: .None
+        drag_reqs: web.EffectTable.new<DragReqTag>()
+    }
+}
+
+/// Every interaction the SPA can send. Copy-only so `web.Binding<Msg>` stays small.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    // auth
+    LoginTokenInput
+    LoginSubmit
+    Logout
+    // navigation
+    GoInbox
+    GoBoard(u64)
+    ToggleSidebar
+    ToggleDrawer
+    CloseDrawer
+    ToggleMobileSwitcher
+    SetViewMode(ViewMode)
+    // filters / search
+    SearchInput
+    ToggleNeedsHuman
+    ToggleStarred
+    ToggleClaimed
+    ToggleIncludeDone
+    TagPick
+    ClearFilters
+    ToggleColumn(u32)
+    Refresh
+    // agent activity
+    UndoEvent(u64)
+    OpenRollback
+    RollbackActorInput
+    RollbackSinceInput
+    RollbackDryRun
+    RollbackSubmit
+    // card dialog
+    OpenCard(u64)
+    CloseDialog
+    EditStart
+    EditCancel
+    EditTitleInput
+    EditBodyInput
+    EditDueInput
+    EditRankInput
+    EditTagsInput
+    ClearEditDue
+    DialogSave
+    StepToggle(u32)
+    StepDraftInput
+    StepAdd
+    CommentDraftInput
+    CommentSubmit
+    ApprovePick(u32)
+    ApproveNoteInput
+    ApproveSubmit
+    ApproveSubmitActive
+    ApproveSubmitDone
+    MovePick
+    ToggleMoveMenu
+    ToggleStar(u64)
+    ForceRelease(u64)
+    RequestDelete(u64)
+    // card actions (tiles, dialog rail, morning plate)
+    CardDone(u64)
+    CardNotNow(u64)
+    CardReplied(u64)
+    PlateCopy(u64)
+    PlateDone(u64)
+    PlatePark(u64)
+    PlateReply(u64)
+    // markdown code block copy
+    CopyBlock(u32)
+    // new card
+    OpenNewCard
+    NewCardTitleInput
+    NewCardBodyInput
+    NewCardColumnPick
+    NewCardExternalKeyInput
+    NewCardDueInput
+    NewCardDuePreset(i32)
+    NewCardStarredToggle
+    NewCardSubmit
+    // new board
+    OpenNewBoard
+    NewBoardSlugInput
+    NewBoardTitleInput
+    NewBoardPolicyPick
+    NewBoardSubmit
+    CloseModal
+    DismissToast
+    // board tidy
+    Tidy
+    // inbox handoff drafts (per-card)
+    InboxNoteInput(u64)
+    InboxOptionPick(u64, u32)
+    InboxApproveActive(u64)
+    InboxApproveDone(u64)
+    // wave P2: undo, theme, palette, shortcuts
+    UndoLastMove
+    CancelPendingDelete(u64)
+    ToggleTheme
+    CmdKOpen
+    CmdKInput
+    CmdKNav(i32)
+    CmdKRun(u32)
+    ShortcutsOpen
+    // wave P2: 1-human + N-agents features
+    DepDraftInput
+    DepAddSubmit
+    DepAdd(u64)
+    DepRemove(u64)
+    NewCardAssigneePick
+    DialogSetAssignee(AssigneeKind)
+    ToggleDialogDeps
+    EditTagDraftInput
+    EditTagColorCycle
+    EditTagColorPick(u32)
+    EditTagAdd
+    EditTagRemove(u32)
+    EditDuePreset(i32)
+    QuickAddOpen(u32)
+    QuickAddInput
+    QuickAddSubmit
+    QuickAddCancel
+    CardMoveUp(u64)
+    CardMoveDown(u64)
+    // pointer drag-and-drop
+    Noop
+    CardPointerDown(u64)
+    CardPointerMove
+    CardPointerUp
+    CardPointerCancel
+    CardKeyDown(u64)
+}
+
+// ── Pure state queries ───────────────────────────────────────────────────────
+
+pub fn board_index_of_id(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.boards.len() {
+        if s.boards[i].board.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn board_title_of_slug(s: State, slug: str) -> str {
+    for i in 0..s.boards.len() {
+        if s.boards[i].board.slug == slug { return s.boards[i].board.title.clone() }
+    }
+    slug.clone()
+}
+
+/// Slug of the first column on the snapshot whose kind is `kind`.
+pub fn column_slug_for_kind(s: State, kind: ColumnKind) -> Option<str> {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.columns.len() {
+                if snap.columns[i].kind == kind { return .Some(snap.columns[i].slug.clone()) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Slug of the first column of `board_slug` whose kind is `kind`, from `s.boards`,
+/// falling back to the snapshot when it shows the same board.
+pub fn column_slug_for_board_kind(s: State, board_slug: str, kind: ColumnKind) -> Option<str> {
+    for i in 0..s.boards.len() {
+        if s.boards[i].board.slug == board_slug {
+            for j in 0..s.boards[i].columns.len() {
+                if s.boards[i].columns[j].kind == kind { return .Some(s.boards[i].columns[j].slug.clone()) }
+            }
+        }
+    }
+    match s.snapshot {
+        .Some(snap) => {
+            if snap.board.slug == board_slug {
+                for i in 0..snap.columns.len() {
+                    if snap.columns[i].kind == kind { return .Some(snap.columns[i].slug.clone()) }
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Finds the board slug that owns card `id` across dialog, inbox and snapshot.
+pub fn board_slug_for_card(s: State, id: u64) -> Option<str> {
+    match s.dialog {
+        .Some(d) => {
+            if d.card_id == id {
+                match d.card {
+                    .Some(det) => {
+                        if !det.board_slug.is_empty() { return .Some(det.board_slug.clone()) }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    match s.inbox {
+        .Some(b) => {
+            for i in 0..b.needs_human.len() {
+                if b.needs_human[i].id == id && !b.needs_human[i].board_slug.is_empty() {
+                    return .Some(b.needs_human[i].board_slug.clone())
+                }
+            }
+            for i in 0..b.morning_plate.len() {
+                if b.morning_plate[i].id == id && !b.morning_plate[i].board_slug.is_empty() {
+                    return .Some(b.morning_plate[i].board_slug.clone())
+                }
+            }
+        }
+        .None => ()
+    }
+    match snapshot_card(s, id) {
+        .Some(c) => {
+            if !c.board_slug.is_empty() { .Some(c.board_slug.clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+pub fn inbox_detail(s: State, id: u64) -> Option<CardDetail> {
+    for i in 0..s.inbox_details.len() {
+        if s.inbox_details[i].card.id == id { return .Some(s.inbox_details[i].clone()) }
+    }
+    .None
+}
+
+pub fn inbox_draft(s: State, id: u64) -> HandoffDraft {
+    for i in 0..s.inbox_drafts.len() {
+        if s.inbox_drafts[i].card_id == id { return s.inbox_drafts[i].clone() }
+    }
+    HandoffDraft { card_id: id, note: "", choice: "" }
+}
+
+pub fn snapshot_card(s: State, id: u64) -> Option<CardSummary> {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                if snap.cards[i].id == id { return .Some(snap.cards[i].clone()) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn is_collapsed(s: State, slug: str) -> bool {
+    for i in 0..s.filters.collapsed_cols.len() {
+        if s.filters.collapsed_cols[i] == slug { return true }
+    }
+    false
+}
+
+pub fn card_matches_filters(s: State, c: CardSummary) -> bool {
+    if s.pending_delete is .Some(pd) {
+        if pd.card_id == c.id { return false }
+    }
+    let f = s.filters
+    if f.only_needs_human && !c.needs_human { return false }
+    if f.only_starred && !c.starred { return false }
+    if f.only_claimed && c.claim is .None { return false }
+    if !f.include_done && c.column_kind == .Done { return false }
+    if !f.filter_tag.is_empty() {
+        let hit = false
+        for i in 0..c.tags.len() {
+            if c.tags[i].name == f.filter_tag { hit = true }
+        }
+        if !hit { return false }
+    }
+    let needle = f.search_q.trim()
+    if !needle.is_empty() {
+        let n = std.text.ascii_lower_str(needle)
+        if std.text.ascii_lower_str(c.title).contains(n) { return true }
+        if std.text.ascii_lower_str(c.column_slug).contains(n) { return true }
+        for i in 0..c.tags.len() {
+            if std.text.ascii_lower_str(c.tags[i].name).contains(n) { return true }
+        }
+        return false
+    }
+    true
+}
+
+/// Indices into `snapshot.cards` that pass the current filters, in server order
+/// (starred DESC, rank ASC).
+pub fn visible_cards(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                if card_matches_filters(s, snap.cards[i]) { out.push(i) }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Indices into `snapshot.cards` for one column, filtered.
+pub fn column_cards(s: State, column_slug: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                let c = snap.cards[i]
+                if c.column_slug == column_slug && card_matches_filters(s, c) { out.push(i) }
+            }
+        }
+        .None => ()
+    }
+    out
+}// ── Wave P2 pure helpers (URL, title, palette, rank, theme) ───────────────────
+
+/// Decodes `/inbox`, `/boards/<slug>` and `/cards/<id>` into a desired route.
+pub fn parse_path_route(path: str) -> DesiredRoute {
+    let p = path.clone()
+    let cut = p.len()
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if (b == '?' || b == '#') && i < cut { cut = i }
+    }
+    let s = p[0u64..cut].clone()
+    let s2 = s
+    while s2.len() > 1u64 && s2.byte(s2.len() - 1u64) == '/' {
+        s2 = s2[0u64..(s2.len() - 1u64)].clone()
+    }
+    if s2 == "/inbox" {
+        return DesiredRoute { route: .Inbox, board_slug: "", card_id: .None, has_target: true }
+    }
+    if s2.starts_with("/boards/") {
+        let slug = s2[8u64..s2.len()].clone()
+        if !slug.is_empty() && !slug.contains("/") {
+            return DesiredRoute { route: .Board, board_slug: slug, card_id: .None, has_target: true }
+        }
+    }
+    if s2.starts_with("/cards/") {
+        let rest = s2[7u64..s2.len()].clone()
+        let id = std.num.parse_u64(rest.trim()) ?? 0u64
+        if id > 0u64 {
+            return DesiredRoute { route: .Inbox, board_slug: "", card_id: .Some(id), has_target: true }
+        }
+    }
+    DesiredRoute { route: .Inbox, board_slug: "", card_id: .None, has_target: false }
+}
+
+/// Current in-app path for the active route and board.
+pub fn current_path(s: State) -> str {
+    if s.route == .Board && !s.active_board_slug.is_empty() {
+        "/boards/${s.active_board_slug}"
+    } else {
+        "/inbox"
+    }
+}
+
+/// Path for one card's detail dialog.
+pub fn card_path(id: u64) -> str {
+    "/cards/${id}"
+}
+
+/// Browser tab title for route, inbox count, board or open dialog.
+pub fn document_title(s: State) -> str {
+    match s.dialog {
+        .Some(d) => match d.card {
+            .Some(det) => {
+                if !det.card.title.is_empty() { "${det.card.title} · todo" } else { "Card · todo" }
+            }
+            .None => "Card · todo"
+        },
+        .None => {
+            if s.route == .Board {
+                "${board_title_of_slug(s, s.active_board_slug.clone())} · todo"
+            } else {
+                let n = match s.inbox {
+                    .Some(b) => b.needs_human.len()
+                    .None => 0u64
+                }
+                if n > 0u64 { "Inbox (${n}) · todo" } else { "Inbox · todo" }
+            }
+        }
+    }
+}
+
+/// Tag color palette cycled by the color-preserving tag editor.
+pub fn tag_color_palette() -> Vec<str> {
+    ["blue".clone(), "peach".clone(), "green".clone(), "purple".clone(), "red".clone(), "gold".clone()]
+}
+
+/// Next palette color after `cur`.
+pub fn next_tag_color(cur: str) -> str {
+    let pal = tag_color_palette()
+    let at = 0u64
+    for i in 0..pal.len() {
+        if pal[i] == cur { at = i + 1u64 }
+    }
+    if at >= pal.len() { pal[0].clone() } else { pal[at].clone() }
+}
+
+pub fn tag_color_at(idx: u32) -> str {
+    let pal = tag_color_palette()
+    let i = idx.to_u64() % pal.len()
+    pal[i].clone()
+}
+
+/// Inbox Needs You list minus a card being optimistically deleted.
+pub fn visible_needs_human(s: State) -> Vec<CardSummary> {
+    let out: Vec<CardSummary> = []
+    match s.inbox {
+        .Some(b) => {
+            for i in 0..b.needs_human.len() {
+                let hidden = false
+                if s.pending_delete is .Some(pd) {
+                    if pd.card_id == b.needs_human[i].id { hidden = true }
+                }
+                if !hidden { out.push(b.needs_human[i].clone()) }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Inbox Morning Plate list minus a card being optimistically deleted.
+pub fn visible_morning_plate(s: State) -> Vec<CardSummary> {
+    let out: Vec<CardSummary> = []
+    match s.inbox {
+        .Some(b) => {
+            for i in 0..b.morning_plate.len() {
+                let hidden = false
+                if s.pending_delete is .Some(pd) {
+                    if pd.card_id == b.morning_plate[i].id { hidden = true }
+                }
+                if !hidden { out.push(b.morning_plate[i].clone()) }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Rank of card `id` in the snapshot, or `None`.
+pub fn snapshot_rank(s: State, id: u64) -> Option<f64> {
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                if snap.cards[i].id == id { return .Some(snap.cards[i].rank) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn rank_of(snap: BoardSnapshot, id: u64) -> f64 {
+    for i in 0..snap.cards.len() {
+        if snap.cards[i].id == id { return snap.cards[i].rank }
+    }
+    0.0
+}
+
+priv fn rank_before(snap: BoardSnapshot, a: u64, b: u64) -> bool {
+    let ra = rank_of(snap, a)
+    let rb = rank_of(snap, b)
+    if ra != rb { return ra < rb }
+    a < b
+}
+
+/// Card ids in one column ordered by rank ASC (tie: id ASC).
+pub fn column_rank_ids(s: State, column_slug: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                if snap.cards[i].column_slug == column_slug { out.push(snap.cards[i].id) }
+            }
+            let i = 1u64
+            while i < out.len() {
+                let key = out[i]
+                let j = i
+                while j > 0u64 && rank_before(snap, key, out[j - 1u64]) {
+                    out[j] = out[j - 1u64]
+                    j -= 1u64
+                }
+                out[j] = key
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+/// New rank that moves the card at `idx` up or down in a rank-sorted column.
+pub fn rank_after_move(ranks: Vec<f64>, idx: u64, up: bool) -> Option<f64> {
+    let n = ranks.len()
+    if n <= 1u64 || idx >= n { return .None }
+    if up {
+        if idx == 0u64 { return .None }
+        if idx == 1u64 { return .Some(ranks[0] - 1.0) }
+        let mid = (ranks[idx - 2u64] + ranks[idx - 1u64]) / 2.0
+        if mid >= ranks[idx - 1u64] { return .Some(ranks[idx - 1u64] - 0.5) }
+        .Some(mid)
+    } else {
+        if idx + 1u64 >= n { return .None }
+        if idx + 2u64 >= n { return .Some(ranks[idx + 1u64] + 1.0) }
+        let mid = (ranks[idx + 1u64] + ranks[idx + 2u64]) / 2.0
+        if mid <= ranks[idx + 1u64] { return .Some(ranks[idx + 1u64] + 0.5) }
+        .Some(mid)
+    }
+}
+
+/// Every command the Cmd/Ctrl+K palette can run.
+pub fn cmdk_all(s: State) -> Vec<CmdKItem> {
+    let out: Vec<CmdKItem> = []
+    out.push(CmdKItem { label: "Go to Inbox".clone(), hint: "I".clone(), msg: .GoInbox })
+    for i in 0..s.boards.len() {
+        out.push(CmdKItem {
+            label: "Open board ${s.boards[i].board.title}"
+            hint: s.boards[i].board.slug.clone()
+            msg: .GoBoard(s.boards[i].board.id)
+        })
+    }
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                let c = snap.cards[i]
+                let hint = match c.external_key {
+                    .Some(k) => k.clone()
+                    .None => "#${c.id}".clone()
+                }
+                out.push(CmdKItem { label: "Open card ${c.title}", hint, msg: .OpenCard(c.id) })
+            }
+        }
+        .None => ()
+    }
+    out.push(CmdKItem { label: "New card".clone(), hint: "C".clone(), msg: .OpenNewCard })
+    out.push(CmdKItem { label: "New board".clone(), hint: "".clone(), msg: .OpenNewBoard })
+    out.push(CmdKItem { label: "Toggle theme".clone(), hint: "T".clone(), msg: .ToggleTheme })
+    out.push(CmdKItem { label: "Refresh".clone(), hint: "R".clone(), msg: .Refresh })
+    out.push(CmdKItem { label: "Rollback agent".clone(), hint: "".clone(), msg: .OpenRollback })
+    out.push(CmdKItem { label: "Keyboard shortcuts".clone(), hint: "?".clone(), msg: .ShortcutsOpen })
+    out
+}
+
+/// Palette results matching `s.cmdk_query` (case-insensitive contains on label + hint).
+pub fn cmdk_results(s: State) -> Vec<CmdKItem> {
+    let all = cmdk_all(s)
+    let q = s.cmdk_query.trim().clone()
+    if q.is_empty() { return all }
+    let needle = std.text.ascii_lower_str(q)
+    let out: Vec<CmdKItem> = []
+    for i in 0..all.len() {
+        let hay = std.text.ascii_lower_str("${all[i].label} ${all[i].hint}")
+        if hay.contains(needle) { out.push(all[i].clone()) }
+    }
+    out
+}

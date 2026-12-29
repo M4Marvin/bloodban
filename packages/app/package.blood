@@ -1,0 +1,13 @@
+Package {
+    name: "todo.app"
+    entry: "todo.app.main"
+    deps: [
+        Dep { name: "todo.core" }
+        Dep { name: "todo.store", caps: [.Clock, .Fs, .Stdio, .Env, .Net] }
+        Dep { name: "todo.transport", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
+}

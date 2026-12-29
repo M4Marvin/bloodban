@@ -1,0 +1,54 @@
+namespace todo.app
+
+pub const USAGE: str = "todo — single-user + multi-agent task & outreach engine\n\nUsage: todo <command> [flags]\n\nCommands:\n  inbox [--since 12h]\n  approve <id> [--to col] [--note text] [--choice text]\n  undo <event_id>\n  rollback --actor <id> --since 15m [--dry-run]\n  token create <name> [--actor human|agent] [--boards *|a,b] [--caps read,...] [--max-writes-per-min N]\n  token ls | token revoke <name>\n  board ensure <slug> --title T [--policy default|outreach] [--wip-limit N]\n      [--human-only-col slug]... --col slug:Title:kind[:default]...\n  board ls | board show <slug> | board tidy <slug> --older-than 14d\n  next --board <slug> [--column c] [--claim 600] [--no-auto-start] [--run-id id]\n  claim <id> [--ttl 600] | renew <id> [--ttl 600] | release <id>\n  card ls <board> [--column c] [--tag t] [-q text] [--unclaimed] [--needs-human]\n      [--include-done] [--compact|--full]\n  card show <id> [--copy-block N]\n  card upsert <board> <key> --title T [--column c] [--rank R] [--body-file -|path]\n      [--step text]... [--tag name[:color]]... [--meta JSON] [--due expr] [--star]\n      [--assignee any|human|agent] [--idempotency-key K]\n  card patch <id> [--expect-version N] [--title T] [--body-file -|path] [--due expr]\n      [--clear-due] [--star|--unstar] [--meta JSON] [--rank R] [--reason text]\n  card move <id> --to <col> [--rank R] [--expect-version N] [--reason text]\n  card done|park|reply <id>\n  card handoff <id> --ask text [--expect-version N] [--options A|B] [--artifact path]...\n  card dep <id> --blocked-by <other> | --unblock <other>\n  card comment <id> --body text | --body-file -\n  card delete <id> [--reason text] [--purge]\n  events <board> [--since-id N] [--limit N] [--wait 30s]\n  outreach fetch|gate|sync|push|status|due ...\n  serve [--listen 127.0.0.1:8013] [--db path]\n  doctor\n  migrate-vikunja --from URL --token-file path [--exclude-project N]... [--dry-run]\n  mcp\n\nGlobal flags: --json --dry-run --non-interactive --api-url URL --db PATH --token-file PATH\n              --tz IANA --run-id ID --quiet --verbose\n"
+
+pub fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, http.Client } {
+    let raw_args = std.os.args()
+    let p = parse_args(raw_args)
+    if p.pos.len() == 0 || p.has("--help") {
+        write_stdout(USAGE)
+        return 0
+    }
+    let cfg = load_config()
+    let cmd = p.pos[0].clone()
+    let transport = match resolve_transport(p, cfg) {
+        .Ok { value } => value
+        .Err { error } => return render_error(.Validation, error.message.clone(), error.hint.clone()),
+    }
+    let api_url = match resolve_api_url_for_transport(p, cfg, transport) {
+        .Ok { value } => value
+        .Err { error } => return render_error(.Validation, error.message.clone(), error.hint.clone()),
+    }
+    let db_path = resolve_db_path(p, cfg)
+    let tz = resolve_tz(p, cfg)
+    let token: Option<std.Redacted<str>> = if cmd == "migrate-vikunja" { resolve_token_no_flag(p, cfg) } else { resolve_token(p, cfg) }
+    let run_id: Option<str> = match p.value("--run-id") {
+        .Some(v) => Option.Some(v)
+        .None => match std.sys.Env.var("TODO_RUN_ID") { .Some(v) => if v.is_empty() { Option.None } else { Option.Some(v) }, .None => Option.None }
+    }
+    let nonint = p.has("--non-interactive") || (std.sys.Env.var("TODO_NON_INTERACTIVE") ?? "") == "1"
+    let tty = is_local_tty() && !nonint
+    let ctx = Ctx { p, token, api_url, db_path, tz, run_id, tty }
+    if cmd == "board" { return cmd_board(ctx) }
+    if cmd == "card" { return cmd_card(ctx) }
+    if cmd == "events" { return cmd_events(ctx) }
+    if cmd == "inbox" { return cmd_inbox(ctx) }
+    if cmd == "approve" { return cmd_approve(ctx) }
+    if cmd == "undo" { return cmd_undo(ctx) }
+    if cmd == "rollback" { return cmd_rollback(ctx) }
+    if cmd == "next" { return cmd_next(ctx) }
+    if cmd == "claim" || cmd == "renew" || cmd == "release" { return cmd_claim_ctl(ctx, cmd) }
+    if cmd == "token" { return cmd_token(ctx) }
+    if cmd == "doctor" { return cmd_doctor(ctx) }
+    if cmd == "serve" { return cmd_serve(ctx) }
+    if cmd == "outreach" { return cmd_outreach(ctx) }
+    if cmd == "migrate-vikunja" { return cmd_migrate(ctx) }
+    if cmd == "mcp" { return cmd_mcp(ctx) }
+    print_resp(ctx, todo.transport.rpc_err(0, .Validation, "unknown command '${cmd}'", "Run todo --help"))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        run_cli()
+    }
+}

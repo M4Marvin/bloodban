@@ -1,0 +1,33 @@
+namespace todo.store
+
+pub layer Memory: todo.store.BurstTracker needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, Vec<i64>>>> =
+        std.sync.Shared.new_mutex<Map<str, Vec<i64>>>(Map.new())
+
+    fn check_and_tick(actor_id: str, limit_per_min: u64) fails { todo.core.BurstExceeded } {
+        if limit_per_min == 0 { return }
+        let now = now_unix()
+        let cutoff = now - 60
+        std.sync.Shared.with_mutex(state, { mut m =>
+            let prev: Vec<i64> = m.lookup(actor_id) ?? []
+            let recent: Vec<i64> = []
+            for t in prev {
+                if t > cutoff {
+                    recent.push(t)
+                }
+            }
+            if recent.len() >= limit_per_min {
+                let oldest = if recent.is_empty() { now } else { recent[0] }
+                let retry_after = if oldest + 60 > now { (oldest + 60 - now).to_u64() } else { 1 }
+                fail todo.core.BurstExceeded {
+                    actor: actor_id.clone()
+                    limit_per_min
+                    retry_after_secs: retry_after
+                }
+            }
+            recent.push(now)
+            m.insert(actor_id.clone(), recent)
+            ()
+        })
+    }
+}

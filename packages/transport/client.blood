@@ -1,0 +1,30 @@
+namespace todo.transport
+
+pub fn call_rpc_http(base_url: str, env: todo.core.RpcEnvelope) -> todo.core.RpcResp needs { http.Client } {
+    let base: str = if base_url.ends_with("/") { base_url[0..base_url.len() - 1].clone() } else { base_url.clone() }
+    let env2 = env.clone()
+    let tok = env2.token.clone()
+    env2.token = Option.None
+    let base_req = http.ClientRequest.post("${base}/api/rpc")
+        .with_json(env2)
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let req = match tok {
+        .Some(t) => base_req.with_bearer(t) ?? return rpc_err(0, .AuthFailed, "invalid token header", ""),
+        .None => base_req
+    }
+    try {
+        let resp = http.Client.execute(req)?
+        let body = resp.text()?
+        let parsed = try { std.json.decode<todo.core.RpcResp>(body.clone())? } catch {
+            std.json.Bad { .. } => {
+                let envtry = try { std.json.decode<todo.core.ErrorEnvelope>(body.clone())? } catch {
+                    std.json.Bad { .. } => return rpc_err(0, .Internal, "invalid server response", "")
+                }
+                return todo.core.RpcResp { proto_ver: 1, req_id: 0, ok: false, payload_json: "", error: .Some(envtry) }
+            }
+        }
+        parsed
+    } catch {
+        _ => rpc_err(0, .NetworkError, "http request failed", "Check the API URL and network"),
+    }
+}

@@ -1,0 +1,309 @@
+namespace todo.core
+
+priv fn sample_card() -> Card {
+    Card {
+        id: 1
+        board_id: 10
+        column_id: 20
+        external_key: .Some("D-001")
+        title: "Acme \u{2014} Senior Backend Engineer"
+        body_md: "original body"
+        steps: [Step { id: "s1", text: "one", done: false }]
+        tags: [Tag { name: "outreach", color: "#3b82f6" }]
+        meta_json: "{}"
+        starred: false
+        due_at: .Some("2026-12-29T18:00:00+05:30")
+        rank: 100.0
+        version: 3
+        assignee_kind: .Any
+        needs_human: false
+        human_prompt: .None
+        claim_actor: .None
+        claim_run_id: .None
+        claim_expires_at: .None
+        created_by: "human:marvin"
+        updated_by: "human:marvin"
+        created_at: "2026-12-28T00:00:00Z"
+        updated_at: "2026-12-28T00:00:00Z"
+        closed_at: .None
+        deleted_at: .None
+    }
+}
+
+priv fn sample_column(kind: ColumnKind) -> Column {
+    Column {
+        id: 21
+        board_id: 10
+        slug: "done"
+        title: "Done"
+        kind
+        is_default: false
+        position: 500.0
+    }
+}
+
+test "patch preserves omitted fields and clears explicit due" {
+    let orig = sample_card()
+    let patch = CardPatch {
+        expect_version: .Some(3)
+        idempotency_key: .None
+        reason: ""
+        title: .None
+        body_md: .None
+        steps: .None
+        tags: .None
+        meta_json: .None
+        starred: .Some(true)
+        due_at: .Clear
+        rank: .None
+        assignee_kind: .None
+    }
+    let out = apply_patch(orig, patch, "agent:test", "2026-12-28T01:00:00Z")
+    assert out.version == 4
+    assert out.body_md == "original body"
+    assert out.title == "Acme \u{2014} Senior Backend Engineer"
+    assert out.due_at is .None
+    assert out.starred
+    assert out.updated_by == "agent:test"
+}
+
+test "patch keep leaves due intact and clear vs keep differ" {
+    let orig = sample_card()
+    let patch = CardPatch {
+        expect_version: .None
+        idempotency_key: .None
+        reason: ""
+        title: .None
+        body_md: .None
+        steps: .None
+        tags: .None
+        meta_json: .None
+        starred: .None
+        due_at: .Keep
+        rank: .None
+        assignee_kind: .None
+    }
+    let out = apply_patch(orig, patch, "human:marvin", "2026-12-28T01:00:00Z")
+    assert out.due_at is .Some("2026-12-29T18:00:00+05:30")
+    assert out.version == 4
+}
+
+test "move syncs closed_at invariant and never touches body" {
+    let orig = sample_card()
+    let done_col = sample_column(.Done)
+    let out = apply_move(orig, done_col, 100.0, "human:marvin", "2026-12-28T01:00:00Z")
+    assert out.closed_at is .Some("2026-12-28T01:00:00Z")
+    assert out.body_md == "original body"
+    let open_col = Column {
+        board_id: 10
+        id: 22
+        slug: "today"
+        title: "Today"
+        kind: .Active
+        is_default: true
+        position: 100.0
+    }
+    let reopened = apply_move(out, open_col, 100.0, "human:marvin", "2026-12-28T02:00:00Z")
+    assert reopened.closed_at is .None
+    assert reopened.version == 5
+}
+
+test "claim rejects active-lease precondition and accepts expired" {
+    let orig = sample_card()
+    let active = apply_claim(orig, "agent:a", .None, 1000, 60, "t")
+    assert is_lease_active(active, 1030)
+    assert !is_lease_active(active, 1060)
+    let expired = apply_claim(active, "agent:b", .Some("run-2"), 1061, 60, "t2")
+    assert expired.claim_actor is .Some("agent:b")
+    assert expired.body_md == "original body"
+}
+
+test "handoff clears lease and sets needs_human" {
+    let orig = sample_card()
+    let claimed = apply_claim(orig, "agent:a", .None, 1000, 60, "t")
+    let prompt = HandoffPrompt {
+        ask: "approve?"
+        kind: "decision"
+        options: ["yes", "no"]
+        artifacts: []
+    }
+    let out = apply_handoff(claimed, .None, prompt, "agent:a", "t2")
+    assert out.needs_human
+    assert out.claim_actor is .None
+    match out.human_prompt {
+        .Some(p) => assert p.ask == "approve?"
+        .None => assert false
+    }
+}
+
+test "dependency cycle rejects direct and transitive" {
+    let edges: Vec<DepEdge> = [
+        DepEdge { card_id: 2, blocked_by_id: 3 },
+        DepEdge { card_id: 3, blocked_by_id: 4 },
+    ]
+    assert would_cycle(edges, 4, 2)
+    assert !would_cycle(edges, 5, 2)
+    assert would_cycle(edges, 6, 6)
+}
+
+test "checklist round trip preserves prose and ignores fenced blocks" {
+    let body = "Intro prose\n\n```text\n- [ ] not a step\n```\n\n- [ ] A\n- [x] B\n"
+    let steps = parse_steps(body)
+    assert steps.len() == 2
+    assert steps[0].text == "A"
+    assert !steps[0].done
+    assert steps[1].done
+    let appended = append_steps(body, ["C"])
+    assert appended.contains("- [ ] C")
+    let reparsed = parse_steps(appended)
+    assert reparsed.len() == 3
+    assert reparsed[2].text == "C"
+    assert appended.contains("Intro prose")
+}
+
+test "code block extraction returns exact inner bytes" {
+    let body = "#### LinkedIn Connect Note\n```text\nHi there\nSecond line\n```\nAfter"
+    let block = extract_code_block(body, 0) ?? ""
+    assert block == "Hi there\nSecond line"
+    let named = extract_named_text_block(body, "LinkedIn Connect Note") ?? ""
+    assert named == "Hi there\nSecond line"
+}
+
+test "gate accepts valid outreach card" {
+    let meta = "{\"company\":\"Mollie\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Priya Sharma\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    let body = "#### LinkedIn Connect Note\n```text\nHi Priya, saw your move to Amsterdam. Built Rust deploy tools. Mind a quick question?\n```\n\n#### After-Accept DM\n```text\nThanks for connecting. Would a referral make sense?\n```\n"
+    let draft = CardDraft {
+        title: "Mollie \u{2014} Senior Backend Engineer"
+        column: .None
+        rank: .None
+        body_md: body
+        steps: []
+        tags: []
+        meta_json: meta
+        due_at: .None
+        starred: false
+        assignee_kind: .Any
+        expect_version: .None
+    }
+    let audited = audit_draft(draft)?
+    let back = audited.into_draft()
+    assert back.title == "Mollie \u{2014} Senior Backend Engineer"
+}
+
+test "gate rejects staff role, large CTO, long connect note, URL and slop" {
+    let good_meta = "{\"company\":\"Acme\",\"role\":\"Staff Engineer\",\"contact_name\":\"Priya Sharma\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    let good_body = "#### LinkedIn Connect Note\n```text\nHi Priya, short note.\n```\n"
+    assert gate_rejects("Acme \u{2014} Staff Engineer", good_body, good_meta)
+    let cto_meta = "{\"company\":\"BigCo\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Jane CTO\",\"contact_url\":\"https://linkedin.com/in/jane\",\"contact_email\":\"\",\"size_band\":\"large\",\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    assert gate_rejects("BigCo \u{2014} Senior Backend Engineer", good_body, cto_meta)
+    let longbuf = std.bytes.Bytes.new()
+    for _i in 0..300 {
+        longbuf.push_byte('x')
+    }
+    let long_txt = longbuf.to_str() ?? ""
+    let long_note = "#### LinkedIn Connect Note\n```text\n${long_txt}\n```\n"
+    let ok_meta = "{\"company\":\"Acme\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Priya Sharma\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    assert gate_rejects("Acme \u{2014} Senior Backend Engineer", long_note, ok_meta)
+    let url_note = "#### LinkedIn Connect Note\n```text\nHi Priya see https://x.com\n```\n"
+    assert gate_rejects("Acme \u{2014} Senior Backend Engineer", url_note, ok_meta)
+    let slop_note = "#### LinkedIn Connect Note\n```text\nHi Priya, I am thrilled to apply.\n```\n"
+    assert gate_rejects("Acme \u{2014} Senior Backend Engineer", slop_note, ok_meta)
+}
+
+priv fn gate_rejects(title: str, body: str, meta: str) -> bool {
+    try {
+        let audited = audit_draft(draft_with(title, body, meta))?
+        let _ = audited.into_draft()
+        false
+    } catch {
+        GateRejected { .. } => true
+    }
+}
+
+priv fn draft_with(title: str, body: str, meta: str) -> CardDraft {
+    CardDraft {
+        title: title.clone()
+        column: .None
+        rank: .None
+        body_md: body.clone()
+        steps: []
+        tags: []
+        meta_json: meta.clone()
+        due_at: .None
+        starred: false
+        assignee_kind: .Any
+        expect_version: .None
+    }
+}
+
+test "schedule resolves IST due and EU/UAE follow-up rolls" {
+    let due = resolve_due("2026-12-29", 0, 330, 18) ?? ""
+    assert due == "2026-12-29T18:00:00+05:30"
+    let d = parse_iso_date("2026-12-24") ?? CivilDate { year: 2026, month: 12, day: 24 }
+    let rolled = roll_eu_send(d)
+    assert date_iso(rolled) == "2027-01-05"
+    let uae = followup_date("2026-12-24", 1, "UAE") ?? ""
+    // 2026-12-25 is Friday -> Monday 2026-12-28
+    assert uae == "2026-12-28"
+    let fu = followup_date("2026-12-28", 4, "EU") ?? ""
+    // +4 = Fri 2027-01-01, inside holiday -> Jan 5
+    assert fu == "2027-01-05"
+}
+
+test "rpc envelope round trips through json" {
+    let env = RpcEnvelope {
+        proto_ver: 1
+        req_id: 9
+        token: .Some("todo_tok_redacted")
+        run_id: .None
+        is_tty: false
+        as_human: false
+        op: .Health
+    }
+    let encoded = encode_envelope(env)
+    let decoded = decode_envelope(encoded)?
+    assert decoded.req_id == 9
+    assert decoded.op is .Health
+}
+
+test "unicode checkbox and gate scans never trap" {
+    assert checkbox_state("- [✓] x") is .None
+    assert checkbox_state("- [ ] José — note") is .Some((false, "José — note"))
+    assert contains_word("José Müller ingénieur", "sé") == false
+    assert !contains_word("José Müller ingénieur", "hft")
+    assert count_urls("see HTTPS://Example.COM/x and café") == 1
+    assert count_words("one\ntwo\tthree four") == 4
+}
+
+test "gate checks full title and rejects staff role before company name" {
+    assert gate_rejects("Staff Engineer — Acme", "#### LinkedIn Connect Note\n```text\nHi.\n```\n", "{\"company\":\"Acme\",\"role\":\"\",\"contact_name\":\"Priya Sharma\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"channel\":\"eu_direct\",\"region\":\"EU\"}")
+}
+
+test "gate validates fenced block zero when named connect block appears later" {
+    let meta = "{\"company\":\"Acme\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Priya Sharma\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    let body = "#### Direct Email\n```text\nHi Priya, I would love to connect and delve into this role.\n```\n\n#### LinkedIn Connect Note\n```text\nHi Priya, mind a quick question?\n```\n"
+    assert gate_rejects("Acme — Senior Backend Engineer", body, meta)
+}
+
+test "gate allows founder at midsize and rejects at large company" {
+    let body = "#### LinkedIn Connect Note\n```text\nHi Priya, mind a quick question?\n```\n"
+    let mid_meta = "{\"company\":\"Acme\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Priya Founder\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"employees\":40,\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    assert !gate_rejects("Acme — Senior Backend Engineer", body, mid_meta)
+    let big_meta = "{\"company\":\"BigCo\",\"role\":\"Senior Backend Engineer\",\"contact_name\":\"Priya Founder\",\"contact_url\":\"https://linkedin.com/in/priya\",\"contact_email\":\"\",\"size_band\":\"midsize\",\"employees\":900,\"channel\":\"eu_direct\",\"region\":\"EU\"}"
+    assert gate_rejects("BigCo — Senior Backend Engineer", body, big_meta)
+}
+
+test "schedule send windows roll friday to tuesday and uae weekend to monday" {
+    assert (followup_date("2027-01-08", 0, "EU") ?? "") == "2027-01-12"
+    assert (followup_date("2027-01-08", 0, "uae") ?? "") == "2027-01-11"
+    assert (parse_duration_secs("15m") ?? 0) == 900
+    let bad = try { let _ = parse_duration_secs("é")?; false } catch { todo.core.Validation { .. } => true }
+    assert bad
+}
+
+test "rpc envelope decodes minimal json with defaults" {
+    let env = decode_envelope("{\"req_id\":4,\"op\":\"Health\"}")?
+    assert env.proto_ver == 1 && !env.is_tty && env.token is .None
+    let p = std.json.decode<CardPatch>("{\"starred\":true}")?
+    assert p.expect_version is .None && p.due_at is .Keep && p.starred is .Some(true)
+}

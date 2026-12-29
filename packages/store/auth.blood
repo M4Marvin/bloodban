@@ -1,0 +1,282 @@
+namespace todo.store
+
+/// Sealed linear authority proof owned by the store package.
+pub linear struct VerifiedAuth {
+    kind: todo.core.ActorKind
+    actor_id: str
+    run_id: Option<str>
+    boards: todo.core.ScopeBoards
+    caps: u64
+    burst_limit: u64
+}
+
+priv fn auth_from_parts(
+    kind: todo.core.ActorKind,
+    actor_id: str,
+    run_id: Option<str>,
+    boards: todo.core.ScopeBoards,
+    caps: u64,
+    burst_limit: u64,
+) -> VerifiedAuth {
+    VerifiedAuth {
+        kind
+        actor_id: actor_id.clone()
+        run_id: run_id.clone()
+        boards: boards.clone()
+        caps
+        burst_limit
+    }
+}
+
+priv fn auth_from_token(row: TokenRow, run_id: Option<str>) -> VerifiedAuth {
+    let kind = parse_actor_kind(row.actor_kind)
+    let boards = parse_allowed_boards(row.allowed_boards_json)
+    auth_from_parts(kind, row.actor_id, run_id, boards, row.caps_mask, row.max_writes_per_min)
+}
+
+priv fn local_human_auth(is_tty: bool) -> VerifiedAuth fails { todo.core.AuthFailed } {
+    if is_tty {
+        auth_from_parts(.Human, "human:marvin".clone(), Option.None, .All, todo.core.CAP_ALL, 0)
+    } else {
+        fail todo.core.AuthFailed {
+            message: "local human auth requires an interactive TTY"
+            hint: "Run from an interactive terminal or supply a scoped token"
+        }
+    }
+}
+
+pub fn VerifiedAuth.actor_id(a: VerifiedAuth) -> view str { a.actor_id }
+pub fn VerifiedAuth.is_agent(a: VerifiedAuth) -> bool { a.kind is .Agent }
+pub fn VerifiedAuth.is_human(a: VerifiedAuth) -> bool { a.kind is .Human }
+pub fn VerifiedAuth.burst_limit(a: VerifiedAuth) -> u64 { a.burst_limit }
+pub fn VerifiedAuth.run_id(a: VerifiedAuth) -> Option<str> { a.run_id.clone() }
+
+pub fn VerifiedAuth.has_cap(a: VerifiedAuth, bit: u64) -> bool {
+    if bit == 0 { return false }
+    (a.caps & bit) == bit
+}
+
+pub fn VerifiedAuth.require_cap(a: VerifiedAuth, bit: u64) -> () fails { todo.core.PolicyDenied } {
+    if !a.has_cap(bit) {
+        fail todo.core.PolicyDenied {
+            code: "MISSING_CAPABILITY"
+            message: "token lacks required capability"
+            hint: "Mint a token with the needed capability"
+        }
+    }
+}
+
+pub fn VerifiedAuth.require_human(a: VerifiedAuth) -> () fails { todo.core.PolicyDenied } {
+    if a.kind is .Agent {
+        fail todo.core.PolicyDenied {
+            code: "HUMAN_ONLY"
+            message: "operation requires the human owner"
+            hint: "Ask Marvin to run this operation"
+        }
+    }
+}
+
+pub fn VerifiedAuth.allows_board(a: VerifiedAuth, slug: str) -> bool {
+    if a.boards is .All { return true }
+    let allowed = match a.boards {
+        .Allow { boards } => boards
+        .All => []
+    }
+    for b in allowed {
+        if b == slug { return true }
+    }
+    false
+}
+
+pub fn VerifiedAuth.require_board(a: VerifiedAuth, slug: str) -> () fails { todo.core.PolicyDenied } {
+    if !a.allows_board(slug) {
+        fail todo.core.PolicyDenied {
+            code: "BOARD_OUT_OF_SCOPE"
+            message: "token is not scoped to board '${slug}'"
+            hint: "Use a token scoped to this board"
+        }
+    }
+}
+
+pub fn VerifiedAuth.boards(a: VerifiedAuth) -> todo.core.ScopeBoards { a.boards.clone() }
+
+pub fn VerifiedAuth.finish_read(move a: VerifiedAuth) {
+    match move a {
+        VerifiedAuth { kind: _, actor_id: _, run_id: _, boards: _, caps: _, burst_limit: _ } => ()
+    }
+}
+
+pub fn VerifiedAuth.into_stamp(move a: VerifiedAuth) -> todo.core.AuthStamp {
+    let stamp = todo.core.AuthStamp {
+        actor_id: a.actor_id.clone()
+        run_id: a.run_id.clone()
+        is_agent: a.is_agent()
+        is_human: a.is_human()
+    }
+    VerifiedAuth.finish_read(move a)
+    stamp
+}
+
+@derive(Eq, Show)
+pub struct TokenRow {
+    pub token_hash: str
+    pub actor_kind: str
+    pub actor_id: str
+    pub allowed_boards_json: str
+    pub caps_mask: u64
+    pub max_writes_per_min: u64
+}
+
+pub fn parse_allowed_boards(s: str) -> todo.core.ScopeBoards {
+    let t = s.trim()
+    if t == "\"*\"" || t == "*" {
+        return .All
+    }
+    let boards: Vec<str> = try {
+        std.json.decode<Vec<str>>(t)?
+    } catch {
+        _ => []
+    }
+    .Allow { boards }
+}
+
+pub fn parse_actor_kind(s: str) -> todo.core.ActorKind {
+    if s == "agent" { .Agent } else { .Human }
+}
+
+pub fn lookup_token(
+    mut db: bsqlite.Database,
+    raw_token: str,
+    now_iso: str,
+) -> Option<TokenRow> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let digest = token_hash(raw_token)
+    let rs = q(
+        mut db,
+        "SELECT token_hash, actor_kind, actor_id, allowed_boards_json, caps_mask, max_writes_per_min
+         FROM tokens WHERE token_hash = ? AND revoked_at IS NULL",
+        [p_text(digest.clone())],
+    )?
+    let row = rs.get(0) ?? return Option.None
+    let stored_hash = sval(row, 0)
+    if !constant_time_eq(stored_hash, digest) {
+        return Option.None
+    }
+    let found = TokenRow {
+        token_hash: stored_hash
+        actor_kind: sval(row, 1)
+        actor_id: sval(row, 2)
+        allowed_boards_json: sval(row, 3)
+        caps_mask: ival(row, 4).to_u64()
+        max_writes_per_min: ival(row, 5).to_u64()
+    }
+    let _ = x(
+        mut db,
+        "UPDATE tokens SET last_used_at = ? WHERE token_hash = ?",
+        [p_text(now_iso), p_text(found.token_hash.clone())],
+    )?
+    .Some(found)
+}
+
+pub fn create_token_db(
+    mut db: bsqlite.Database,
+    name: str,
+    raw_token: str,
+    actor_kind: str,
+    actor_id: str,
+    allowed_boards_json: str,
+    caps_mask: u64,
+    max_writes_per_min: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    let now_text = now_iso()
+    let digest = token_hash(raw_token)
+    let _ = x(
+        mut db,
+        "INSERT INTO tokens(name, actor_kind, actor_id, token_hash, allowed_boards_json, caps_mask, max_writes_per_min, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            p_text(name), p_text(actor_kind), p_text(actor_id), p_text(digest),
+            p_text(allowed_boards_json), p_u64(caps_mask), p_u64(max_writes_per_min), p_text(now_text),
+        ],
+    )?
+}
+
+pub fn create_token(
+    state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+    name: str,
+    raw_token: str,
+    actor_kind: str,
+    actor_id: str,
+    allowed_boards_json: str,
+    caps_mask: u64,
+    max_writes_per_min: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db =>
+        create_token_db(mut db, name, raw_token, actor_kind, actor_id, allowed_boards_json, caps_mask, max_writes_per_min)?
+    })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TokenInfo {
+    pub id: u64
+    pub name: str
+    pub actor_kind: str
+    pub actor_id: str
+    pub allowed_boards_json: str
+    pub caps_mask: u64
+    pub max_writes_per_min: u64
+    pub created_at: str
+    pub last_used_at: Option<str>
+    pub revoked_at: Option<str>
+}
+
+pub fn list_tokens_db(mut db: bsqlite.Database) -> Vec<TokenInfo> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT id, name, actor_kind, actor_id, allowed_boards_json, caps_mask, max_writes_per_min, created_at, last_used_at, revoked_at FROM tokens ORDER BY id", [])?
+    let out: Vec<TokenInfo> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(r) {
+            out.push(TokenInfo {
+                id: ival(r, 0).to_u64()
+                name: sval(r, 1)
+                actor_kind: sval(r, 2)
+                actor_id: sval(r, 3)
+                allowed_boards_json: sval(r, 4)
+                caps_mask: ival(r, 5).to_u64()
+                max_writes_per_min: ival(r, 6).to_u64()
+                created_at: sval(r, 7)
+                last_used_at: opt_str(r, 8)
+                revoked_at: opt_str(r, 9)
+            })
+        }
+    }
+    out
+}
+
+pub fn revoke_token_db(mut db: bsqlite.Database, name: str, now_text: str) -> bool needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let n = x(mut db, "UPDATE tokens SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL", [p_text(now_text), p_text(name)])?
+    n > 0
+}
+
+pub fn count_tokens_db(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT COUNT(*) FROM tokens", [])?
+    if rs.get(0) is .Some(r) { ival(r, 0).to_u64() } else { 0 }
+}
+
+pub fn list_tokens_guarded(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) -> Vec<TokenInfo> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db => list_tokens_db(mut db)? })
+}
+
+pub fn revoke_token_guarded(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, name: str, now_text: str) -> bool needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db => revoke_token_db(mut db, name, now_text)? })
+}
+
+pub fn count_tokens_guarded(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) -> u64 needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db => count_tokens_db(mut db)? })
+}
+
+pub fn lookup_token_guarded(
+    state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+    raw_token: str,
+    now_text: str,
+) -> Option<TokenRow> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db => lookup_token(mut db, raw_token, now_text)? })
+}

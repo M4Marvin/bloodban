@@ -1,0 +1,321 @@
+namespace todo.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CivilDate {
+    pub year: i64
+    pub month: u64
+    pub day: u64
+}
+
+pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe: i64 = y - era * 400
+    let m: i64 = month.to_i64()
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(days: i64) -> CivilDate {
+    let z: i64 = days + 719468
+    let era: i64 = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    CivilDate { year, month: m.to_u64(), day: d.to_u64() }
+}
+
+pub fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i64, month: u64) -> u64 {
+    if month == 2 {
+        if is_leap(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+pub fn parse_iso_date(s: str) -> CivilDate fails { Validation } {
+    let t = s.trim()
+    let parts = t.split("-")
+    if parts.len() != 3 {
+        fail Validation { message: "invalid ISO date '${s}'", hint: "Use YYYY-MM-DD" }
+    }
+    let y = parse_u64_checked(parts[0]) ?? fail Validation { message: "invalid year in '${s}'", hint: "Use YYYY-MM-DD" }
+    let m = parse_u64_checked(parts[1]) ?? fail Validation { message: "invalid month in '${s}'", hint: "Use YYYY-MM-DD" }
+    let d = parse_u64_checked(parts[2]) ?? fail Validation { message: "invalid day in '${s}'", hint: "Use YYYY-MM-DD" }
+    if m < 1 || m > 12 {
+        fail Validation { message: "month out of range in '${s}'", hint: "Use month 01-12" }
+    }
+    if y < 1 || y > 9999 {
+        fail Validation { message: "year out of range in '${s}'", hint: "Use year 0001-9999" }
+    }
+    let year = y.to_i64()
+    let dim = days_in_month(year, m)
+    if d < 1 || d > dim {
+        fail Validation { message: "day out of range in '${s}'", hint: "Use a valid day for the month" }
+    }
+    CivilDate { year, month: m, day: d }
+}
+
+fn parse_u64_checked(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10 { return .None }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn date_iso(d: CivilDate) -> str {
+    let out: str = ""
+    pad_i64(mut out, d.year, 4)
+    out.push("-")
+    pad_u64(mut out, d.month, 2)
+    out.push("-")
+    pad_u64(mut out, d.day, 2)
+    out
+}
+
+pub fn pad_u64(mut out: str, v: u64, width: u64) -> () {
+    let digits: u64 = 1
+    let tmp = v
+    while tmp >= 10 {
+        tmp /= 10
+        digits += 1
+    }
+    let pad = width
+    while pad > digits {
+        out.push("0")
+        pad -= 1
+    }
+    std.text.push_u64(mut out, v)
+}
+
+pub fn pad_i64(mut out: str, v: i64, width: u64) -> () {
+    if v < 0 {
+        out.push("-")
+        pad_u64(mut out, (- v).to_u64(), width - 1)
+    } else {
+        pad_u64(mut out, v.to_u64(), width)
+    }
+}
+
+/// Monday = 0 .. Sunday = 6.
+pub fn weekday_mon0(days: i64) -> u64 {
+    let rem = ((days + 3) % 7 + 7) % 7
+    rem.to_u64()
+}
+
+pub fn date_weekday(d: CivilDate) -> u64 {
+    weekday_mon0(days_from_civil(d.year, d.month, d.day))
+}
+
+pub fn date_add_days(d: CivilDate, n: i64) -> CivilDate {
+    civil_from_days(days_from_civil(d.year, d.month, d.day) + n)
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -(((- a) + b - 1) / b) }
+}
+
+pub fn positive_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+pub fn civil_from_unix(unix_secs: i64, offset_minutes: i64) -> CivilDate {
+    let local = unix_secs + offset_minutes * 60
+    let days = floor_div(local, 86400)
+    civil_from_days(days)
+}
+
+pub fn format_local_datetime(days: i64, hour: u64, offset_minutes: i64) -> str {
+    let d = civil_from_days(days)
+    let out: str = date_iso(d)
+    out.push("T")
+    pad_u64(mut out, hour, 2)
+    out.push(":00:00")
+    if offset_minutes >= 0 {
+        out.push("+")
+        pad_u64(mut out, (offset_minutes / 60).to_u64(), 2)
+    } else {
+        out.push("-")
+        pad_u64(mut out, ((- offset_minutes) / 60).to_u64(), 2)
+    }
+    out.push(":")
+    pad_u64(mut out, positive_mod(offset_minutes, 60).to_u64(), 2)
+    out
+}
+
+pub fn starts_plus_days(expr: str) -> Option<u64> {
+    if !expr.starts_with("+") || !expr.ends_with("d") { return .None }
+    if expr.len() < 3 { return .None }
+    let inner: view str = expr[1..expr.len() - 1]
+    parse_u64_checked(inner)
+}
+
+fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn two_digits(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len() { return .None }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if !is_ascii_digit(a) || !is_ascii_digit(b) { return .None }
+    .Some((a - '0').to_u64() * 10 + (b - '0').to_u64())
+}
+
+pub fn validate_rfc3339(s: str) -> bool {
+    let n = s.len()
+    if n < 20 { return false }
+    let i: u64 = 0
+    while i < 10 {
+        let b = s.byte(i)
+        if !(is_ascii_digit(b) || b == '-') { return false }
+        i += 1
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' { return false }
+    if s.byte(13) != ':' || s.byte(16) != ':' { return false }
+    let hh = two_digits(s, 11) ?? return false
+    let mm = two_digits(s, 14) ?? return false
+    let ss = two_digits(s, 17) ?? return false
+    if hh > 23 || mm > 59 || ss > 60 { return false }
+    if n == 20 {
+        return s.byte(19) == 'Z'
+    }
+    if n != 25 { return false }
+    let sign = s.byte(19)
+    if sign != '+' && sign != '-' { return false }
+    if s.byte(22) != ':' { return false }
+    let oh = two_digits(s, 20) ?? return false
+    let om = two_digits(s, 23) ?? return false
+    oh <= 23 && om <= 59
+}
+
+/// Resolve today/tomorrow/+Nd/ISO date to RFC 3339 in the configured fixed offset.
+pub fn resolve_due(expr: str, now_unix: i64, offset_minutes: i64, default_hour: u64) -> str fails { Validation } {
+    let t = expr.trim()
+    if t == "" {
+        fail Validation { message: "empty due expression", hint: "Use today, tomorrow, +4d, or YYYY-MM-DD" }
+    }
+    if default_hour > 23 {
+        fail Validation { message: "default_hour must be 0..23", hint: "Use an hour between 0 and 23" }
+    }
+    let today = civil_from_unix(now_unix, offset_minutes)
+    let today_days = days_from_civil(today.year, today.month, today.day)
+    if t == "today" {
+        return format_local_datetime(today_days, default_hour, offset_minutes)
+    }
+    if t == "tomorrow" {
+        return format_local_datetime(today_days + 1, default_hour, offset_minutes)
+    }
+    if starts_plus_days(t) is .Some(n) {
+        if n > 36500 {
+            fail Validation { message: "due offset too large", hint: "Use +Nd where N <= 36500" }
+        }
+        return format_local_datetime(today_days + n.to_i64(), default_hour, offset_minutes)
+    }
+    if t.contains("T") || t.contains("t") {
+        if !validate_rfc3339(t) {
+            fail Validation { message: "invalid timestamp '${expr}'", hint: "Use RFC 3339 with explicit T and offset/Z" }
+        }
+        let _ = parse_iso_date(t[0..10])?
+        return t.clone()
+    }
+    let d = parse_iso_date(t)?
+    let days = days_from_civil(d.year, d.month, d.day)
+    format_local_datetime(days, default_hour, offset_minutes)
+}
+
+pub fn roll_eu_send(d: CivilDate) -> CivilDate {
+    let cur = d
+    if (cur.month == 12 && cur.day >= 24) || (cur.month == 1 && cur.day <= 4) {
+        let year = if cur.month == 12 { cur.year + 1 } else { cur.year }
+        cur = CivilDate { year, month: 1, day: 5 }
+    }
+    loop {
+        let wd = date_weekday(cur)
+        // Fri (4) through Mon (0) are outside the Tue-Thu send window.
+        if wd == 4 || wd == 5 || wd == 6 || wd == 0 {
+            cur = date_add_days(cur, 1)
+        } else {
+            break cur
+        }
+    }
+}
+
+pub fn roll_uae_send(d: CivilDate) -> CivilDate {
+    let cur = d
+    let wd = date_weekday(cur)
+    // Fri/Sat weekend rolls to Monday.
+    if wd == 4 { return date_add_days(cur, 3) }
+    if wd == 5 { return date_add_days(cur, 2) }
+    cur
+}
+
+pub fn followup_date(sent_date: str, offset_days: i64, region_name: str) -> str fails { Validation } {
+    let d = parse_iso_date(sent_date)?
+    let target = date_add_days(d, offset_days)
+    let rn = upper_ascii_text(region_name.trim())
+    let adj = if rn == "UAE" { roll_uae_send(target) } else { roll_eu_send(target) }
+    date_iso(adj)
+}
+
+pub fn upper_ascii_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_duration_secs(s: str) -> u64 fails { Validation } {
+    let t = s.trim()
+    if t == "" {
+        fail Validation { message: "empty duration", hint: "Use 15m, 12h, 14d, or seconds" }
+    }
+    let numtxt: view str = if t.ends_with("s") { t[0..t.len() - 1] }
+    else if t.ends_with("m") { t[0..t.len() - 1] }
+    else if t.ends_with("h") { t[0..t.len() - 1] }
+    else if t.ends_with("d") { t[0..t.len() - 1] }
+    else { t }
+    let mult2: u64 = if t.ends_with("s") { 1 }
+        else if t.ends_with("m") { 60 }
+        else if t.ends_with("h") { 3600 }
+        else if t.ends_with("d") { 86400 }
+        else { 1 }
+    if parse_u64_checked(numtxt) is .Some(n) {
+        if n == 0 {
+            fail Validation { message: "duration must be positive", hint: "Use 15m, 12h, 14d" }
+        }
+        if n > std.u64.MAX / mult2 {
+            fail Validation { message: "duration overflow", hint: "Use a smaller duration" }
+        }
+        return n * mult2
+    }
+    fail Validation { message: "invalid duration '${s}'", hint: "Use 15m, 12h, 14d, or seconds" }
+}

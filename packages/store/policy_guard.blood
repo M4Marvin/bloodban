@@ -1,0 +1,552 @@
+namespace todo.store
+
+pub fn burst_check_opt(actor: str, limit: u64) -> Option<todo.core.BurstExceeded> needs { todo.store.BurstTracker } {
+    if limit == 0 { return .None }
+    try {
+        todo.store.BurstTracker.check_and_tick(actor, limit)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+fn cap_denied() -> todo.core.PolicyDenied {
+    todo.core.PolicyDenied { code: "MISSING_CAPABILITY", message: "token lacks required capability", hint: "Mint a token with the needed capability" }
+}
+
+fn board_denied(slug: str) -> todo.core.PolicyDenied {
+    todo.core.PolicyDenied { code: "BOARD_OUT_OF_SCOPE", message: "token is not scoped to board '${slug}'", hint: "Use a token scoped to this board" }
+}
+
+fn human_denied() -> todo.core.PolicyDenied {
+    todo.core.PolicyDenied { code: "HUMAN_ONLY", message: "operation requires the human owner", hint: "Ask Marvin to run this operation" }
+}
+
+pub layer PolicyGuard: todo.store.TodoStore needs { todo.store.TodoStore, todo.store.BurstTracker } {
+    fn list_boards(move auth: todo.store.VerifiedAuth) -> Vec<todo.core.BoardSummary> fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_READ) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.list_boards(move auth)?
+    }
+
+    fn board_cards(move auth: todo.store.VerifiedAuth, slug: str, q: todo.core.CardQuery) -> todo.core.BoardSnapshot fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_READ) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(slug)
+        }
+        todo.store.TodoStore.board_cards(move auth, slug, q)?
+    }
+
+    fn get_card(move auth: todo.store.VerifiedAuth, id: u64) -> todo.core.CardDetail fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_READ) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        todo.store.TodoStore.get_card(move auth, id)?
+    }
+
+    fn human_inbox(move auth: todo.store.VerifiedAuth, since_iso: Option<str>) -> todo.core.InboxBriefing fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_READ) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.human_inbox(move auth, since_iso)?
+    }
+
+    fn events_since(move auth: todo.store.VerifiedAuth, slug: str, since_id: u64, limit: u64, wait_secs: u64) -> Vec<todo.core.Event> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_READ) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(slug)
+        }
+        todo.store.TodoStore.events_since(move auth, slug, since_id, limit, wait_secs)?
+    }
+
+    fn claim_next(move auth: todo.store.VerifiedAuth, slug: str, req: todo.core.ClaimNextReq) -> Option<todo.core.ClaimedCard> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_CLAIM) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.claim_next(move auth, slug, req)?
+    }
+
+    fn claim_card(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.ClaimReq) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_CLAIM) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.claim_card(move auth, id, req)?
+    }
+
+    fn renew_claim(move auth: todo.store.VerifiedAuth, id: u64, ttl_secs: u64) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_CLAIM) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        todo.store.TodoStore.renew_claim(move auth, id, ttl_secs)?
+    }
+
+    fn release_claim(move auth: todo.store.VerifiedAuth, id: u64) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_CLAIM) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        todo.store.TodoStore.release_claim(move auth, id)?
+    }
+
+    fn handoff_to_human(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.HandoffReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_MOVE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if auth.is_agent() && req.expect_version is .None {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail todo.core.Validation { message: "agents must pass expect_version on handoff", hint: "Read card_get and pass expect_version=<card.version>" }
+        }
+        let bmeta = try {
+            todo.store.TodoStore.board_meta(meta.board_slug)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if auth.is_agent() && req.to_column is .Some(col) {
+            for c in bmeta.human_only_cols {
+                if c == col {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail todo.core.PolicyDenied { code: "HUMAN_ONLY_COLUMN", message: "agents cannot move cards to '${col}'", hint: "Call card_handoff without to_column." }
+                }
+            }
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.handoff_to_human(move auth, id, req)?
+    }
+
+    fn approve_card(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.ApproveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.Validation, todo.core.StoreError } {
+        if auth.is_agent() {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail human_denied()
+        }
+        if !auth.has_cap(todo.core.CAP_ADMIN) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.approve_card(move auth, id, req)?
+    }
+
+    fn ensure_board(move auth: todo.store.VerifiedAuth, spec: todo.core.BoardSpec) -> todo.core.Board fails { todo.core.PolicyDenied, todo.core.Validation, todo.core.StoreError } {
+        if auth.is_agent() {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail human_denied()
+        }
+        if !auth.has_cap(todo.core.CAP_ADMIN) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.ensure_board(move auth, spec)?
+    }
+
+    fn upsert_by_key(move auth: todo.store.VerifiedAuth, slug: str, key: str, draft: todo.core.CardDraft, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_WRITE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        let meta = try {
+            todo.store.TodoStore.board_meta(slug)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if auth.is_agent() && draft.column is .Some(col) {
+            for c in meta.human_only_cols {
+                if c == col {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail todo.core.PolicyDenied { code: "HUMAN_ONLY_COLUMN", message: "agents cannot place cards in '${col}'", hint: "Call card_handoff instead." }
+                }
+            }
+        }
+        if meta.policy is .Outreach {
+            let audited = try {
+                todo.core.audit_draft(draft)?
+            } catch {
+                e => {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail e
+                }
+            }
+            todo.store.TodoStore.upsert_outreach(move auth, slug, key, move audited, idem)?
+        } else {
+            todo.store.TodoStore.upsert_by_key(move auth, slug, key, draft, idem)?
+        }
+    }
+
+    fn upsert_outreach(move auth: todo.store.VerifiedAuth, slug: str, key: str, move card: todo.core.AuditedCard, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_WRITE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            let _ = card.into_draft()
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            let _ = card.into_draft()
+            fail board_denied(slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            let _ = card.into_draft()
+            fail err
+        }
+        let bmeta = try {
+            todo.store.TodoStore.board_meta(slug)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                let _ = card.into_draft()
+                fail e
+            }
+        }
+        if !(bmeta.policy is .Outreach) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            let _ = card.into_draft()
+            fail todo.core.Validation { message: "upsert_outreach requires an outreach board", hint: "Use upsert_by_key on default boards" }
+        }
+        todo.store.TodoStore.upsert_outreach(move auth, slug, key, move card, idem)?
+    }
+
+    fn patch_card(move auth: todo.store.VerifiedAuth, id: u64, patch: todo.core.CardPatch) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.GateRejected, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_WRITE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if auth.is_agent() && patch.expect_version is .None {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail todo.core.Validation { message: "agents must pass expect_version on patch_card", hint: "Read card_get first and pass expect_version=<card.version>" }
+        }
+        if meta.board_policy is .Outreach && patch.body_md is .Some(body) {
+            try {
+                todo.core.check_body_rules(body)?
+            } catch {
+                e => {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail e
+                }
+            }
+        }
+        if meta.board_policy is .Outreach && patch.title is .Some(t) {
+            try {
+                todo.core.check_title(t)?
+            } catch {
+                e => {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail e
+                }
+            }
+        }
+        if meta.board_policy is .Outreach && patch.meta_json is .Some(m) {
+            try {
+                todo.core.check_meta(m)?
+            } catch {
+                e => {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail e
+                }
+            }
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.patch_card(move auth, id, patch)?
+    }
+
+    fn move_card(move auth: todo.store.VerifiedAuth, id: u64, dest: todo.core.MoveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_MOVE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if auth.is_agent() && dest.expect_version is .None {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail todo.core.Validation { message: "agents must pass expect_version on move_card", hint: "Read card_get first and pass expect_version=<card.version>" }
+        }
+        let bmeta = try {
+            todo.store.TodoStore.board_meta(meta.board_slug)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if auth.is_agent() {
+            for c in bmeta.human_only_cols {
+                if c == dest.column {
+                    todo.store.VerifiedAuth.finish_read(move auth)
+                    fail todo.core.PolicyDenied {
+                        code: "HUMAN_ONLY_COLUMN"
+                        message: "agents cannot move cards to '${dest.column}'"
+                        hint: "Call card_handoff instead."
+                    }
+                }
+            }
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.move_card(move auth, id, dest)?
+    }
+
+    fn set_dep(move auth: todo.store.VerifiedAuth, card_id: u64, blocked_by: u64, remove: bool) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.CycleDetected, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_WRITE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(card_id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        let bmeta = try {
+            todo.store.TodoStore.card_meta(blocked_by)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(bmeta.board_slug) || bmeta.board_slug != meta.board_slug {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail todo.core.Validation { message: "dependency must be on the same board", hint: "Link cards on the same board only" }
+        }
+        todo.store.TodoStore.set_dep(move auth, card_id, blocked_by, remove)?
+    }
+
+    fn delete_card(move auth: todo.store.VerifiedAuth, id: u64, purge: bool, reason: str) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_DELETE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if purge && auth.is_agent() {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail todo.core.PolicyDenied { code: "HUMAN_ONLY_PURGE", message: "agents cannot hard-purge cards", hint: "Use soft-delete" }
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.delete_card(move auth, id, purge, reason)?
+    }
+
+    fn add_comment(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.CommentReq) -> todo.core.Comment fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_COMMENT) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        let meta = try {
+            todo.store.TodoStore.card_meta(id)?
+        } catch {
+            e => {
+                todo.store.VerifiedAuth.finish_read(move auth)
+                fail e
+            }
+        }
+        if !auth.allows_board(meta.board_slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(meta.board_slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.add_comment(move auth, id, req)?
+    }
+
+    fn tidy_board(move auth: todo.store.VerifiedAuth, slug: str, older_than_secs: u64) -> todo.core.TidyReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.BurstExceeded, todo.core.StoreError } {
+        if !auth.has_cap(todo.core.CAP_MOVE) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        if !auth.allows_board(slug) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail board_denied(slug)
+        }
+        if burst_check_opt(auth.actor_id(), auth.burst_limit()) is .Some(e) {
+            let err = e.clone()
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail err
+        }
+        todo.store.TodoStore.tidy_board(move auth, slug, older_than_secs)?
+    }
+
+    fn undo_event(move auth: todo.store.VerifiedAuth, event_id: u64) -> todo.core.UndoReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.StoreError } {
+        if auth.is_agent() {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail human_denied()
+        }
+        if !auth.has_cap(todo.core.CAP_ADMIN) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.undo_event(move auth, event_id)?
+    }
+
+    fn rollback_actor(move auth: todo.store.VerifiedAuth, target_actor: str, since_iso: str, dry_run: bool) -> todo.core.RollbackReport fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        if auth.is_agent() {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail human_denied()
+        }
+        if !auth.has_cap(todo.core.CAP_ADMIN) {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            fail cap_denied()
+        }
+        todo.store.TodoStore.rollback_actor(move auth, target_actor, since_iso, dry_run)?
+    }
+
+    ..
+}

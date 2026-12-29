@@ -1,0 +1,452 @@
+namespace todo.core
+
+pub const GATE_FORBIDDEN_TERMS: [str; 15] = [
+    "sirius international holdings",
+    "employment visa",
+    "actively looking",
+    "available immediately",
+    "notice period",
+    "50 trading systems",
+    "high-frequency trading",
+    "aankalan",
+    "hac-net",
+    "rust polars",
+    "morphotechdata",
+    "charonx",
+    "chub-vote",
+    "personal rust trading-engine",
+    "trading-engine rebuild",
+]
+
+pub const GATE_WORD_TERMS: [str; 3] = ["hft", "celery", "jenkins"]
+
+pub const GATE_SLOP_TERMS: [str; 14] = [
+    "most recently i built",
+    "passionate about",
+    "i'd love to connect",
+    "i would love to connect",
+    "thrilled to",
+    "excited to apply",
+    "delve",
+    "spearheaded",
+    "synerg",
+    "impressed by your",
+    "walk through the architecture for 15 minutes",
+    "chat for 15 minutes",
+    "talk for 15 minutes",
+    "would love to share my resume",
+]
+
+pub const GATE_OVER_LEVEL: [str; 17] = [
+    "engineering manager",
+    "tech director",
+    "enterprise architect",
+    "solutions architect",
+    "chief architect",
+    "vice president",
+    "head of",
+    "distinguished",
+    "principal",
+    "director",
+    "chief",
+    "staff",
+    "fellow",
+    "cto",
+    "vp",
+    "engineering director",
+    "head of engineering",
+]
+
+pub const GATE_UNDER_LEVEL: [str; 12] = [
+    "intern",
+    "internship",
+    "working student",
+    "werkstudent",
+    "apprentice",
+    "new grad",
+    "junior",
+    "jr",
+    "entry-level",
+    "graduate program",
+    "graduate programme",
+    "entry level",
+]
+
+pub const GATE_WRONG_DISCIPLINE: [str; 24] = [
+    "devops",
+    "sre",
+    "site reliability",
+    "ios engineer",
+    "android engineer",
+    "mobile engineer",
+    "flutter",
+    "firmware",
+    "embedded c",
+    "asic",
+    "fpga",
+    "qa engineer",
+    "quality assurance engineer",
+    "test automation",
+    "sdet",
+    "salesforce",
+    "sap",
+    "scrum master",
+    "product manager",
+    "ux designer",
+    "sales engineer",
+    "account executive",
+    "data analyst",
+    "bi analyst",
+]
+
+@derive(Eq, Show, std.Json)
+pub struct OutreachMeta {
+    pub company: str = ""
+    pub role: str = ""
+    pub contact_name: str = ""
+    pub contact_url: str = ""
+    pub contact_email: str = ""
+    pub size_band: str = "midsize"
+    pub employees: u64 = 0
+    pub channel: str = ""
+    pub r#region: str = "EU"
+}
+
+/// Sealed proof that a draft passed the outreach gate.
+pub linear struct AuditedCard {
+    draft: CardDraft
+}
+
+pub fn AuditedCard.into_draft(move a: AuditedCard) -> CardDraft {
+    match move a {
+        AuditedCard { draft } => draft
+    }
+}
+
+fn parse_meta(meta_json: str) -> OutreachMeta {
+    if meta_json.trim() == "" {
+        return OutreachMeta {
+            company: "", role: "", contact_name: "", contact_url: ""
+            contact_email: "", size_band: "midsize", channel: "", r#region: "EU"
+        }
+    }
+    try {
+        std.json.decode<OutreachMeta>(meta_json)?
+    } catch {
+        _ => OutreachMeta {
+            company: "", role: "", contact_name: "", contact_url: ""
+            contact_email: "", size_band: "midsize", channel: "", r#region: "EU"
+        }
+    }
+}
+
+pub fn check_title(title: str) -> () fails { GateRejected } {
+    check_role(role_from_title(title))?
+    check_role(title)?
+}
+
+pub fn audit_draft(draft: CardDraft) -> AuditedCard fails { GateRejected } {
+    let meta = parse_meta(draft.meta_json)
+    check_title(draft.title)?
+    if !meta.role.is_empty() {
+        check_role(meta.role)?
+    }
+    check_contact(meta)?
+    check_body_rules(draft.body_md)?
+    AuditedCard { draft: draft.clone() }
+}
+
+pub fn check_role(role: str) -> () fails { GateRejected } {
+    let low = lower_ascii(role)
+    for term in GATE_OVER_LEVEL {
+        if contains_word(low, term) {
+            fail GateRejected {
+                rule: "ROLE_OVER_LEVEL"
+                message: "role is over-leveled: '${term}'"
+                hint: "Target peer/EM/senior engineer roles instead"
+            }
+        }
+    }
+    for term in GATE_UNDER_LEVEL {
+        if contains_word(low, term) {
+            fail GateRejected {
+                rule: "ROLE_UNDER_LEVEL"
+                message: "role is under-leveled: '${term}'"
+                hint: "Target senior backend/systems roles"
+            }
+        }
+    }
+    for term in GATE_WRONG_DISCIPLINE {
+        if contains_word(low, term) {
+            fail GateRejected {
+                rule: "ROLE_WRONG_DISCIPLINE"
+                message: "wrong discipline: '${term}'"
+                hint: "Target backend/systems/Rust/AI roles"
+            }
+        }
+    }
+    if contains_word(low, "infrastructure engineer") && !contains_word(low, "trading infrastructure") {
+        fail GateRejected {
+            rule: "ROLE_WRONG_DISCIPLINE"
+            message: "generic infrastructure engineer role"
+            hint: "Target specific backend/systems roles"
+        }
+    }
+    if contains_word(low, "cloud infrastructure") {
+        fail GateRejected {
+            rule: "ROLE_WRONG_DISCIPLINE"
+            message: "cloud infrastructure discipline"
+            hint: "Target backend/systems roles"
+        }
+    }
+}
+
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+fn role_from_title(title: str) -> str {
+    let sep = " \u{2014} "
+    if find_opt(title, sep) is .Some(i) {
+        return title[i + sep.len()..title.len()].trim().clone()
+    }
+    if find_opt(title, " - ") is .Some(i) {
+        return title[i + 3..title.len()].trim().clone()
+    }
+    title.clone()
+}
+
+/// Lowercase ASCII only; non-ASCII bytes pass through and do not match ASCII rules.
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    while idx < s.len() {
+        let b = s.byte(idx)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        idx += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn check_contact(meta: OutreachMeta) -> () fails { GateRejected } {
+    let name = meta.contact_name.trim()
+    if name.is_empty() {
+        fail GateRejected {
+            rule: "CONTACT_MISSING"
+            message: "contact: missing human name"
+            hint: "Include meta.contact_name for the target person"
+        }
+    }
+    let low = lower_ascii(name)
+    if contains_word(low, "hiring team") || contains_word(low, "careers")
+        || contains_word(low, "recruiting team") || contains_word(low, "talent team")
+        || contains_word(low, "hr team") {
+        fail GateRejected {
+            rule: "CONTACT_GENERIC"
+            message: "contact: generic non-human name"
+            hint: "Find a named human contact"
+        }
+    }
+    let band = lower_ascii(meta.size_band.trim())
+    let chan = lower_ascii(meta.channel.trim())
+    let is_large = band == "large" || meta.employees > 500
+    if is_large && chan != "hn" && chan != "rust" {
+        for exec in ["cto", "ceo", "coo", "cfo", "chief", "vp", "vice president", "svp", "evp", "founder", "co-founder", "head of global"] {
+            if contains_word(low, exec) {
+                fail GateRejected {
+                    rule: "CONTACT_EXEC_TOO_SENIOR"
+                    message: "contact: executive title '${exec}' at ${band} company"
+                    hint: "Target squad EM, tech lead, recruiter, or peer"
+                }
+            }
+        }
+    }
+    let url = meta.contact_url.trim()
+    let email = meta.contact_email.trim()
+    if !(url.starts_with("https://") || url.starts_with("http://") || !email.is_empty()) {
+        fail GateRejected {
+            rule: "CONTACT_URL_MISSING"
+            message: "contact: need http(s) contact_url or contact_email"
+            hint: "Add a real contact URL or email"
+        }
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let after_scheme: view str = if url.starts_with("https://") { url[8..url.len()] } else { url[7..url.len()] }
+        let host_end = find_opt(after_scheme, "/") ?? after_scheme.len()
+        let host = lower_ascii(after_scheme[0..host_end].trim())
+        let path_part: view str = if host_end < after_scheme.len() { after_scheme[host_end..after_scheme.len()] } else { "" }
+        let low_path = lower_ascii(path_part.trim())
+        let path_trimmed = low_path.trim()
+        let is_careers_path = path_trimmed == "/careers" || path_trimmed.ends_with("/careers") || path_trimmed == "/careers/"
+        let is_careers_host = path_trimmed.is_empty() || path_trimmed == "/"
+        if is_careers_path || (is_careers_host && host.starts_with("careers.")) {
+            fail GateRejected {
+                rule: "CONTACT_GENERIC_URL"
+                message: "contact: generic /careers URL cannot be contact_url"
+                hint: "Link to the person's profile instead"
+            }
+        }
+    }
+    if !email.is_empty() && chan != "hn" && chan != "rust" {
+        let at = find_opt(email, "@") ?? 0
+        let raw_local = lower_ascii(email[0..at].trim())
+        let plus = find_opt(raw_local, "+") ?? raw_local.len()
+        let local = raw_local[0..plus].trim()
+        if local == "info" || local == "jobs" || local == "careers" || local == "hello" {
+            fail GateRejected {
+                rule: "CONTACT_GENERIC_INBOX"
+                message: "contact: generic inbox (${local}@)"
+                hint: "Email a named human"
+            }
+        }
+    }
+}
+
+pub fn check_meta(meta_json: str) -> () fails { GateRejected } {
+    check_contact(parse_meta(meta_json))?
+}
+
+pub fn check_body_rules(body: str) -> () fails { GateRejected } {
+    let named = extract_named_text_block(body, "LinkedIn Connect Note")
+    let first = extract_code_block(body, 0)
+    let has_named = named is .Some(_)
+    let connect_opt = match named {
+        .Some(n) => Option.Some(n)
+        .None => first.clone()
+    }
+    let connect = match connect_opt {
+        .Some(n) => n
+        .None => fail GateRejected {
+            rule: "CONNECT_NOTE_MISSING"
+            message: "body lacks a fenced text block under 'LinkedIn Connect Note'"
+            hint: "Add #### LinkedIn Connect Note followed by a ```text block"
+        }
+    }
+    check_message(connect.clone(), "connect")?
+    let idx: u64 = 0
+    while extract_code_block(body, idx) is .Some(block) {
+        let is_connect_block = if has_named { block == connect } else { idx == 0 }
+        if !is_connect_block {
+            let mode = if idx > 1 { "followup" } else { "dm" }
+            check_message(block, mode)?
+        }
+        idx += 1
+    }
+}
+
+pub fn check_message(text: str, mode: str) -> () fails { GateRejected } {
+    let norm = lower_ascii(text.replace("\u{2019}", "'"))
+    for term in GATE_FORBIDDEN_TERMS {
+        if term.is_empty() { continue }
+        if norm.contains(term) {
+            fail GateRejected {
+                rule: "FORBIDDEN_TERM"
+                message: "message: forbidden term '${term}'"
+                hint: "Remove the forbidden term"
+            }
+        }
+    }
+    for term in GATE_WORD_TERMS {
+        if contains_word(norm, term) {
+            fail GateRejected {
+                rule: "FORBIDDEN_TERM"
+                message: "message: forbidden term '${term}'"
+                hint: "Remove the forbidden term"
+            }
+        }
+    }
+    for term in GATE_SLOP_TERMS {
+        if norm.contains(term) {
+            fail GateRejected {
+                rule: "AI_SLOP"
+                message: "message: AI-slop phrase '${term}'"
+                hint: "Write in Marvin's plain voice"
+            }
+        }
+    }
+    if count_char(text, 0x2014) >= 2 {
+        fail GateRejected {
+            rule: "EM_DASH_SPAM"
+            message: "message: more than 1 em-dash"
+            hint: "Use at most one em-dash"
+        }
+    }
+    if mode == "connect" {
+        let n: u64 = 0
+        for _c in text.trim().chars() { n += 1 }
+        if n > 280 {
+            fail GateRejected {
+                rule: "CONNECT_TOO_LONG"
+                message: "connect: ${n} chars exceeds 280"
+                hint: "Trim the connect note to 280 chars or fewer"
+            }
+        }
+        if count_urls(text) > 0 {
+            fail GateRejected {
+                rule: "CONNECT_URL"
+                message: "connect: URLs are not allowed in a connect note"
+                hint: "Remove URLs from the connect note"
+            }
+        }
+        for jargon in ["residence visa", "part-time work visa", "sponsorship conversion", "visa sponsorship"] {
+            if norm.contains(jargon) {
+                fail GateRejected {
+                    rule: "CONNECT_VISA_JARGON"
+                    message: "connect: visa jargon '${jargon}'"
+                    hint: "Do not mention visas in Touch 1"
+                }
+            }
+        }
+    } else if mode == "dm" || mode == "email" {
+        let words = count_words(text)
+        if words > 85 {
+            fail GateRejected {
+                rule: "MESSAGE_TOO_LONG"
+                message: "${mode}: ${words} words exceeds 85"
+                hint: "Keep the message under 85 words"
+            }
+        }
+        if count_urls(text) > 1 {
+            fail GateRejected {
+                rule: "MESSAGE_URLS"
+                message: "${mode}: more than 1 URL"
+                hint: "Include at most one URL"
+            }
+        }
+    } else if mode == "followup" {
+        let words = count_words(text)
+        if words > 45 {
+            fail GateRejected {
+                rule: "FOLLOWUP_TOO_LONG"
+                message: "followup: ${words} words exceeds 45"
+                hint: "Keep follow-ups under 45 words"
+            }
+        }
+        if count_urls(text) > 1 {
+            fail GateRejected {
+                rule: "MESSAGE_URLS"
+                message: "followup: more than 1 URL"
+                hint: "Include at most one URL"
+            }
+        }
+    }
+}
+
+/// Check all fenced text blocks individually: first is connect, rest DM.
+pub fn check_blocks(body: str) -> () fails { GateRejected } {
+    let idx: u64 = 0
+    while extract_code_block(body, idx) is .Some(block) {
+        let mode = if idx == 0 { "connect" } else { "dm" }
+        check_message(block, mode)?
+        idx += 1
+    }
+}
+

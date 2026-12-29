@@ -1,0 +1,87 @@
+namespace todo.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ErrorCode {
+    Internal
+    AuthFailed
+    PolicyDenied
+    NotFound
+    Validation
+    GateRejected
+    BurstExceeded
+    CycleDetected
+    NetworkError
+    Conflict
+    LeaseHeld
+}
+
+pub fn error_code_slug(c: ErrorCode) -> str {
+    match c {
+        .Internal => "Internal"
+        .AuthFailed => "AuthFailed"
+        .PolicyDenied => "PolicyDenied"
+        .NotFound => "NotFound"
+        .Validation => "Validation"
+        .GateRejected => "GateRejected"
+        .BurstExceeded => "BurstExceeded"
+        .CycleDetected => "CycleDetected"
+        .NetworkError => "NetworkError"
+        .Conflict => "Conflict"
+        .LeaseHeld => "LeaseHeld"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorEnvelope {
+    pub code: ErrorCode
+    pub message: str
+    pub retryable: bool
+    pub hint: str
+    pub details_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthFailed { pub message: str, pub hint: str }
+
+@derive(Eq, Show, std.Json)
+pub struct PolicyDenied { pub code: str, pub message: str, pub hint: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Validation { pub message: str, pub hint: str }
+
+@derive(Eq, Show, std.Json)
+pub struct GateRejected { pub rule: str, pub message: str, pub hint: str }
+
+@derive(Eq, Show, std.Json)
+pub struct BurstExceeded { pub actor: str, pub limit_per_min: u64, pub retry_after_secs: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Conflict {
+    pub card_id: u64
+    pub expected_version: u64
+    pub current_version: u64
+    pub last_actor: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseHeld { pub card_id: u64, pub holder: str, pub expires_in_secs: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct StoreError { pub message: str }
+
+@derive(Eq, Show, std.Json)
+pub struct NotFound { pub message: str }
+
+pub fn exit_code_for(c: ErrorCode) -> u8 {
+    match c {
+        .Internal => 1
+        .AuthFailed | .PolicyDenied => 2
+        .NotFound => 3
+        .Validation | .GateRejected | .BurstExceeded | .CycleDetected => 4
+        .NetworkError => 5
+        .Conflict | .LeaseHeld => 6
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CycleDetected { pub message: str, pub hint: str }

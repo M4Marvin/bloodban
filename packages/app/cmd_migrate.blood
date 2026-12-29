@@ -1,0 +1,433 @@
+namespace todo.app
+
+@derive(Eq, std.Json)
+pub struct MigrateReport {
+    pub boards: u64
+    pub columns: u64
+    pub cards: u64
+    pub orphans_repaired: u64
+    pub comments: u64
+    pub skipped_projects: u64
+    pub dry_run: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VkError {
+    pub code: todo.core.ErrorCode
+    pub message: str
+    pub hint: str
+}
+
+pub fn print_vk_err(ctx: Ctx, error: VkError) -> u8 needs { std.sys.Stdio } {
+    print_resp(ctx, todo.transport.rpc_err(0, error.code, error.message.clone(), error.hint.clone()))
+}
+
+pub fn vk_request(base: str, path: str, token: view str) -> Result<http.ClientResponse, VkError> needs { http.Client } {
+    let req = try {
+        http.ClientRequest.get("${base}${path}")
+            .with_bearer(token.clone())?
+            .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+    } catch {
+        _ => return Result.Err(VkError { code: .AuthFailed, message: "invalid Vikunja token header", hint: "Check --token-file or vja token.json" })
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return Result.Err(VkError { code: .NetworkError, message: "cannot reach Vikunja API at '${base}'", hint: "Check --from URL" })
+    }
+    Result.Ok(resp)
+}
+
+pub fn vk_status(base: str, path: str, token: view str) -> Result<u16, VkError> needs { http.Client } {
+    match vk_request(base, path, token) {
+        .Ok { value } => Result.Ok(value.status),
+        .Err { error } => Result.Err(error),
+    }
+}
+
+pub fn vk_get(base: str, path: str, token: view str) -> Result<std.json.Value, VkError> needs { http.Client } {
+    let resp = match vk_request(base, path, token) {
+        .Ok { value } => value,
+        .Err { error } => return Result.Err(error),
+    }
+    if resp.status == 401 || resp.status == 403 {
+        return Result.Err(VkError { code: .AuthFailed, message: "Vikunja rejected the token (HTTP ${resp.status}) on '${path}'", hint: "Check --token-file or vja token.json" })
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return Result.Err(VkError { code: .NetworkError, message: "Vikunja request '${path}' returned HTTP ${resp.status}", hint: "" })
+    }
+    let text = try {
+        resp.text()?
+    } catch {
+        _ => return Result.Err(VkError { code: .NetworkError, message: "cannot read Vikunja response body for '${path}'", hint: "" })
+    }
+    try {
+        Result.Ok(std.json.Value.parse(text)?)
+    } catch {
+        _ => Result.Err(VkError { code: .Validation, message: "invalid JSON from Vikunja '${path}'", hint: "" })
+    }
+}
+
+pub fn vk_get_all(base: str, path: str, token: view str) -> Result<Vec<std.json.Value>, VkError> needs { http.Client } {
+    let out: Vec<std.json.Value> = []
+    let sep: str = if path.contains("?") { "&" } else { "?" }
+    for page in 1..201 {
+        let data = match vk_get(base, "${path}${sep}per_page=50&page=${page}", token) {
+            .Ok { value } => value,
+            .Err { error } => return Result.Err(error),
+        }
+        if !data.is_array() {
+            return Result.Err(VkError { code: .Validation, message: "Vikunja response for '${path}' is not a JSON array", hint: "" })
+        }
+        let n = data.len()
+        if n == 0 { break }
+        for i in 0..n {
+            if data.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+        }
+        if n < 50 { break }
+    }
+    Result.Ok(out)
+}
+
+pub fn vk_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+}
+
+pub fn vk_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+pub fn vk_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false
+        .None => false
+    }
+}
+
+pub fn slugify_ascii(s: str) -> str {
+    let low = todo.core.lower_ascii_text(s)
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    let i: u64 = 0
+    while i < low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            if dash && !out.is_empty() { out.push_byte('-') }
+            dash = false
+            out.push_byte(b)
+        } else {
+            dash = true
+        }
+        i += 1
+    }
+    let s2 = out.to_str() ?? ""
+    if s2.is_empty() { "board".clone() } else { s2 }
+}
+
+pub fn vk_column_kind(title: str) -> todo.core.ColumnKind {
+    let low = todo.core.lower_ascii_text(title.trim())
+    if low == "done" || low == "completed" { .Done }
+    else if low == "not now" || low == "not-now" || low == "unsure" { .Parked }
+    else if low == "replied" { .Replied }
+    else if low == "follow-up" || low == "follow up" { .Waiting }
+    else if low == "doing" || low == "in progress" || low == "in-progress" { .InProgress }
+    else { .Active }
+}
+
+pub fn vk_external_key(title: str, vk_id: u64, is_outreach: bool) -> str {
+    if is_outreach {
+        let t = title.trim()
+        if t.starts_with("[") {
+            let close = try { t.find("]")? } catch { std.NotFound { .. } => std.u64.MAX }
+            if close != std.u64.MAX && close > 1 {
+                let inner: str = t[1..close].trim().clone()
+                if inner.starts_with("D-") || inner.starts_with("FU") || inner.starts_with("WEEKLY") {
+                    return inner
+                }
+            }
+        }
+    }
+    "VIKUNJA:${vk_id}"
+}
+
+pub fn read_vk_token(path: str) -> Option<std.Redacted<str>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return Option.None }
+    let t = raw.trim()
+    if t.starts_with("{") {
+        let v = try { std.json.Value.parse(t.clone())? } catch { _ => return Option.None }
+        match v.get_view("token") {
+            .Some(tok) => match tok.as_str() {
+                .Some(s) => if s.is_empty() { Option.None } else { Option.Some(std.Redacted.new(s.clone())) },
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+    } else {
+        Option.Some(std.Redacted.new(t.clone()))
+    }
+}
+
+pub fn cmd_migrate(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, http.Client } {
+    let base = ctx.p.value("--from") ?? "http://127.0.0.1:8014/api/v2"
+    let token_path = ctx.p.value("--token-file") ?? "~/.config/vja/token.json"
+    let path = expand_home(token_path)
+    let vk_token = read_vk_token(path) ?? return print_resp(ctx, todo.transport.rpc_err(0, .AuthFailed, "cannot read Vikunja token file '${path}'", ""))
+    let dry_run = ctx.p.has("--dry-run")
+    let excluded: Vec<u64> = []
+    for raw in ctx.p.values("--exclude-project") {
+        match parse_u64_opt(raw) {
+            .Some(n) => excluded.push(n)
+            .None => return print_resp(ctx, todo.transport.rpc_err(0, .Validation, "invalid --exclude-project '${raw}'", ""))
+        }
+    }
+    let probe = match vk_status(base, "/projects", vk_token.expose()) {
+        .Ok { value } => value,
+        .Err { error } => return print_vk_err(ctx, error),
+    }
+    if probe == 401 || probe == 403 {
+        return print_resp(ctx, todo.transport.rpc_err(0, .AuthFailed, "Vikunja rejected the token", "Check --token-file or vja token.json"))
+    }
+    if probe < 200 || probe >= 300 {
+        return print_resp(ctx, todo.transport.rpc_err(0, .NetworkError, "cannot reach Vikunja API at '${base}'", "Check --from URL"))
+    }
+    let projects = match vk_get_all(base, "/projects", vk_token.expose()) {
+        .Ok { value } => value,
+        .Err { error } => return print_vk_err(ctx, error),
+    }
+    let labels_raw = match vk_get_all(base, "/labels", vk_token.expose()) {
+        .Ok { value } => value,
+        .Err { error } => return print_vk_err(ctx, error),
+    }
+    let label_names: Map<u64, str> = Map.new()
+    let label_colors: Map<u64, str> = Map.new()
+    for lv in labels_raw {
+        let lid = vk_u64(lv, "id")
+        label_names.insert(lid, vk_str(lv, "title"))
+        label_colors.insert(lid, vk_str(lv, "hex_color"))
+    }
+    let boards_count: u64 = 0
+    let columns_count: u64 = 0
+    let cards_count: u64 = 0
+    let orphans: u64 = 0
+    let comments_count: u64 = 0
+    let skipped: u64 = 0
+    for pv in projects {
+        let pid = vk_u64(pv, "id")
+        if excluded.contains(pid) {
+            skipped += 1
+            continue
+        }
+        let title = vk_str(pv, "title")
+        let slug = slugify_ascii(title)
+        let is_outreach = title == "Morning Plate" || slug == "morning-plate"
+        // Views / buckets
+        let views = match vk_get_all(base, "/projects/${pid}/views", vk_token.expose()) {
+            .Ok { value } => value,
+            .Err { error } => return print_vk_err(ctx, error),
+        }
+        let kanban_view_id: u64 = 0
+        for vv in views {
+            let kind = vk_str(vv, "view_kind")
+            if kind == "kanban" {
+                kanban_view_id = vk_u64(vv, "id")
+                break
+            }
+        }
+        let buckets: Vec<std.json.Value> = if kanban_view_id != 0 {
+            match vk_get_all(base, "/projects/${pid}/views/${kanban_view_id}/buckets", vk_token.expose()) {
+                .Ok { value } => value,
+                .Err { error } => return print_vk_err(ctx, error),
+            }
+        } else {
+            []
+        }
+        let cols: Vec<todo.core.ColumnSpec> = []
+        let bucket_slugs: Map<u64, str> = Map.new()
+        let default_slug: str = ""
+        let done_slug: str = ""
+        if buckets.is_empty() {
+            cols.push(todo.core.ColumnSpec { slug: "todo".clone(), title: "To-Do".clone(), kind: .Active, is_default: true })
+            cols.push(todo.core.ColumnSpec { slug: "done".clone(), title: "Done".clone(), kind: .Done, is_default: false })
+            default_slug = "todo"
+            done_slug = "done"
+        } else {
+            let first_active: Option<str> = Option.None
+            for bv in buckets {
+                let bid = vk_u64(bv, "id")
+                let btitle = vk_str(bv, "title")
+                let bslug = slugify_ascii(btitle)
+                let kind = vk_column_kind(btitle)
+                let is_def = kind is .Active && first_active is .None
+                if is_def { first_active = .Some(bslug.clone()) }
+                if kind is .Done && done_slug.is_empty() { done_slug = bslug.clone() }
+                bucket_slugs.insert(bid, bslug.clone())
+                cols.push(todo.core.ColumnSpec { slug: bslug, title: btitle, kind, is_default: is_def })
+            }
+            default_slug = first_active ?? cols[0].slug.clone()
+            if done_slug.is_empty() { done_slug = cols[cols.len() - 1].slug.clone() }
+        }
+        let human_only: Vec<str> = if is_outreach { ["done".clone(), "replied".clone()] } else { [] }
+        let base_spec = todo.core.BoardSpec {
+            slug: slug.clone()
+            title
+            policy: .Default
+            wip_limit: if is_outreach { .Some(3) } else { .None }
+            human_only_cols: human_only.clone()
+            columns: cols.clone()
+        }
+        let outreach_spec = todo.core.BoardSpec {
+            slug: slug.clone()
+            title: base_spec.title.clone()
+            policy: .Outreach
+            wip_limit: .Some(3)
+            human_only_cols: human_only
+            columns: cols.clone()
+        }
+        boards_count += 1
+        columns_count += cols.len()
+        if !dry_run {
+            let resp = exec(ctx, .EnsureBoard { spec: base_spec })
+            if !resp.ok { return print_resp(ctx, resp) }
+        }
+        // Authoritative bucket membership
+        let task_bucket: Map<u64, u64> = Map.new()
+        if kanban_view_id != 0 {
+            let bt = match vk_get(base, "/projects/${pid}/views/${kanban_view_id}/buckets/tasks", vk_token.expose()) {
+                .Ok { value } => Option.Some(value),
+                .Err { error } => return print_vk_err(ctx, error),
+            }
+            if bt is .Some(root) && root.is_array() {
+                for i in 0..root.len() {
+                    if root.at_view(i) is .Some(bv) {
+                        let bid = vk_u64(bv.clone(), "id")
+                        if bv.get_view("tasks") is .Some(tasks) && tasks.is_array() {
+                            for j in 0..tasks.len() {
+                                if tasks.at_view(j) is .Some(tv) {
+                                    let tid: u64 = if tv.as_u64() is .Some(n) {
+                                        n
+                                    } else if tv.is_object() {
+                                        vk_u64(tv.clone(), "id")
+                                    } else { 0 }
+                                    if tid != 0 { task_bucket.insert(tid, bid) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tasks = match vk_get_all(base, "/projects/${pid}/tasks", vk_token.expose()) {
+            .Ok { value } => value,
+            .Err { error } => return print_vk_err(ctx, error),
+        }
+        for tv in tasks {
+            let tid = vk_u64(tv, "id")
+            let ttitle = vk_str(tv, "title")
+            let desc = vk_str(tv, "description")
+            let done = vk_bool(tv, "done")
+            let bucket_id = vk_u64(tv, "bucket_id")
+            if task_bucket.lookup(tid) is .Some(bid) { bucket_id = bid }
+            let col_slug: str = ""
+            if done {
+                col_slug = done_slug.clone()
+            } else if bucket_id != 0 && bucket_slugs.lookup(bucket_id) is .Some(sl) {
+                col_slug = sl.clone()
+            } else {
+                col_slug = default_slug.clone()
+                orphans += 1
+            }
+            let key = vk_external_key(ttitle.clone(), tid, is_outreach)
+            let tags: Vec<todo.core.Tag> = []
+            if tv.get_view("labels") is .Some(lbls) && lbls.is_array() {
+                for j in 0..lbls.len() {
+                    if lbls.at_view(j) is .Some(lv) {
+                        if lv.is_object() {
+                            let lname = vk_str(lv.clone(), "title")
+                            if !lname.is_empty() {
+                                let lcolor = vk_str(lv.clone(), "hex_color")
+                                tags.push(todo.core.Tag { name: lname, color: lcolor })
+                            } else {
+                                let lid = vk_u64(lv.clone(), "id")
+                                tags.push(todo.core.Tag { name: label_names.lookup(lid) ?? "", color: label_colors.lookup(lid) ?? "" })
+                            }
+                        } else if lv.as_u64() is .Some(lid) {
+                            tags.push(todo.core.Tag { name: label_names.lookup(lid) ?? "", color: label_colors.lookup(lid) ?? "" })
+                        }
+                    }
+                }
+            }
+            let steps = todo.core.parse_steps(desc)
+            let meta_json = std.json.encode(MigrateMeta { vikunja_id: tid })
+            let due_raw = vk_str(tv.clone(), "due_date")
+            let due_opt: Option<str> = if due_raw.is_empty() || due_raw.starts_with("0001-01-01") { Option.None } else { Option.Some(due_raw) }
+            let draft = todo.core.CardDraft {
+                title: ttitle
+                column: Option.Some(col_slug.clone())
+                rank: Option.Some(((tid % 10000) * 10).to_f64())
+                body_md: desc
+                steps
+                tags
+                meta_json
+                due_at: due_opt
+                starred: vk_bool(tv, "is_favorite")
+                assignee_kind: .Any
+                expect_version: Option.None
+            }
+            cards_count += 1
+            let card_id: u64 = 0
+            if !dry_run {
+                let resp = exec(ctx, .UpsertByKey { slug: slug.clone(), key, draft, idem: Option.None })
+                if !resp.ok { return print_resp(ctx, resp) }
+                match decode_payload<todo.core.UpsertOutcome>(resp) {
+                    .Some(o) => card_id = o.card.card.id
+                    .None => return print_resp(ctx, todo.transport.rpc_err(0, .Internal, "bad upsert response", ""))
+                }
+            }
+            let cms = match vk_get_all(base, "/tasks/${tid}/comments", vk_token.expose()) {
+                .Ok { value } => value,
+                .Err { error } => return print_vk_err(ctx, error),
+            }
+            for cv in cms {
+                comments_count += 1
+                if !dry_run {
+                    let cid = vk_u64(cv.clone(), "id")
+                    let cbody = vk_str(cv, "comment")
+                    if !cbody.is_empty() {
+                        let creq = todo.core.CommentReq { body_md: cbody, kind: .Note, idempotency_key: Option.Some("vikunja-comment:${cid}") }
+                        let cr = exec(ctx, .AddComment { id: card_id, req: creq })
+                        if !cr.ok { return print_resp(ctx, cr) }
+                    }
+                }
+            }
+        }
+        if !dry_run && is_outreach {
+            let resp = exec(ctx, .EnsureBoard { spec: outreach_spec })
+            if !resp.ok { return print_resp(ctx, resp) }
+        }
+    }
+    match vk_get(base, "/projects", vk_token.expose()) {
+        .Ok { .. } => {}
+        .Err { error } => return print_vk_err(ctx, error),
+    }
+    let report = MigrateReport {
+        boards: boards_count
+        columns: columns_count
+        cards: cards_count
+        orphans_repaired: orphans
+        comments: comments_count
+        skipped_projects: skipped
+        dry_run
+    }
+    print_resp(ctx, todo.transport.rpc_ok(0, std.json.encode(report)))
+}
+
+@derive(Eq, std.Json)
+pub struct MigrateMeta {
+    pub vikunja_id: u64
+}

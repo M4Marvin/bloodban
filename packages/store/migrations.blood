@@ -1,0 +1,150 @@
+namespace todo.store
+
+pub const SCHEMA_VERSION: u64 = 1
+
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS tokens (
+  id                  INTEGER PRIMARY KEY,
+  name                TEXT NOT NULL UNIQUE,
+  actor_kind          TEXT NOT NULL CHECK (actor_kind IN ('human', 'agent')),
+  actor_id            TEXT NOT NULL UNIQUE,
+  token_hash          TEXT NOT NULL UNIQUE,
+  allowed_boards_json TEXT NOT NULL DEFAULT '"*"',
+  caps_mask           INTEGER NOT NULL,
+  max_writes_per_min  INTEGER NOT NULL DEFAULT 60,
+  created_at          TEXT NOT NULL,
+  last_used_at        TEXT,
+  revoked_at          TEXT
+);
+CREATE TABLE IF NOT EXISTS boards (
+  id                   INTEGER PRIMARY KEY,
+  slug                 TEXT NOT NULL UNIQUE,
+  title                TEXT NOT NULL,
+  policy               TEXT NOT NULL DEFAULT 'default' CHECK (policy IN ('default', 'outreach')),
+  wip_limit            INTEGER CHECK (wip_limit IS NULL OR wip_limit >= 1),
+  human_only_cols_json TEXT NOT NULL DEFAULT '[]',
+  position             REAL NOT NULL DEFAULT 1000.0,
+  archived             INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+  created_at           TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS columns (
+  id         INTEGER PRIMARY KEY,
+  board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  slug       TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('active', 'in_progress', 'waiting_human', 'waiting', 'replied', 'parked', 'done')),
+  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+  position   REAL NOT NULL DEFAULT 1000.0,
+  UNIQUE(board_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_columns_board_pos ON columns(board_id, position, id);
+CREATE TABLE IF NOT EXISTS cards (
+  id               INTEGER PRIMARY KEY,
+  board_id         INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  column_id        INTEGER NOT NULL REFERENCES columns(id),
+  external_key     TEXT,
+  title            TEXT NOT NULL,
+  body_md          TEXT NOT NULL DEFAULT '',
+  steps_json       TEXT NOT NULL DEFAULT '[]',
+  tags_json        TEXT NOT NULL DEFAULT '[]',
+  meta_json        TEXT NOT NULL DEFAULT '{}',
+  starred          INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+  due_at           TEXT,
+  rank             REAL NOT NULL DEFAULT 1000.0,
+  version          INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+  assignee_kind    TEXT NOT NULL DEFAULT 'any' CHECK (assignee_kind IN ('any', 'human', 'agent')),
+  needs_human      INTEGER NOT NULL DEFAULT 0 CHECK (needs_human IN (0, 1)),
+  human_prompt_json TEXT NOT NULL DEFAULT '',
+  claim_actor      TEXT,
+  claim_run_id     TEXT,
+  claim_expires_at INTEGER,
+  created_by       TEXT NOT NULL,
+  updated_by       TEXT NOT NULL,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL,
+  closed_at        TEXT,
+  deleted_at       TEXT,
+  UNIQUE(board_id, external_key)
+);
+CREATE INDEX IF NOT EXISTS idx_cards_board_col_rank ON cards(board_id, column_id, starred DESC, rank ASC, id ASC)
+  WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cards_inbox ON cards(needs_human, updated_at DESC)
+  WHERE deleted_at IS NULL AND needs_human = 1;
+CREATE INDEX IF NOT EXISTS idx_cards_active_claims ON cards(claim_expires_at)
+  WHERE deleted_at IS NULL AND claim_actor IS NOT NULL;
+CREATE TABLE IF NOT EXISTS card_deps (
+  card_id       INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  blocked_by_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  PRIMARY KEY (card_id, blocked_by_id),
+  CHECK (card_id != blocked_by_id)
+);
+CREATE INDEX IF NOT EXISTS idx_card_deps_blocker ON card_deps(blocked_by_id);
+CREATE TABLE IF NOT EXISTS comments (
+  id         INTEGER PRIMARY KEY,
+  card_id    INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  actor      TEXT NOT NULL,
+  kind       TEXT NOT NULL DEFAULT 'note' CHECK (kind IN ('note', 'handoff', 'decision', 'artifact')),
+  body_md    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comments_card ON comments(card_id, id);
+CREATE TABLE IF NOT EXISTS events (
+  id              INTEGER PRIMARY KEY,
+  board_id        INTEGER NOT NULL,
+  card_id         INTEGER,
+  external_key    TEXT,
+  kind            TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  run_id          TEXT,
+  reason          TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT,
+  from_col        TEXT,
+  to_col          TEXT,
+  to_kind         TEXT,
+  before_version  INTEGER,
+  after_version   INTEGER,
+  before_json     TEXT,
+  after_json      TEXT,
+  created_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_idempotency ON events(actor, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_board_cursor ON events(board_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_actor_time ON events(actor, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id, id DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
+  title,
+  body_md,
+  content='cards',
+  content_rowid='id'
+);
+DROP TRIGGER IF EXISTS cards_ai;
+DROP TRIGGER IF EXISTS cards_ad;
+DROP TRIGGER IF EXISTS cards_au;
+CREATE TRIGGER cards_ai AFTER INSERT ON cards BEGIN
+  INSERT INTO cards_fts(rowid, title, body_md) VALUES (new.id, new.title, new.body_md);
+END;
+CREATE TRIGGER cards_ad AFTER DELETE ON cards BEGIN
+  INSERT INTO cards_fts(cards_fts, rowid, title, body_md)
+    SELECT 'delete', old.id, old.title, old.body_md WHERE old.deleted_at IS NULL;
+END;
+CREATE TRIGGER cards_au AFTER UPDATE OF title, body_md, deleted_at ON cards BEGIN
+  INSERT INTO cards_fts(cards_fts, rowid, title, body_md)
+    SELECT 'delete', old.id, old.title, old.body_md WHERE old.deleted_at IS NULL;
+  INSERT INTO cards_fts(rowid, title, body_md)
+    SELECT new.id, new.title, new.body_md WHERE new.deleted_at IS NULL;
+END;
+PRAGMA user_version = 1;
+"""
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    try {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        let _ = db.exec("PRAGMA busy_timeout = 5000")?
+        let _ = db.exec("PRAGMA synchronous = NORMAL")?
+        let _ = db.exec(SCHEMA_SQL)?
+    } catch {
+        e => fail todo.core.StoreError { message: "failed to initialize schema: ${bsqlite.error_text(e)}" }
+    }
+}

@@ -1,0 +1,38 @@
+namespace todo.store
+
+pub service todo.store.TodoStore {
+    fn health() -> todo.core.HealthInfo
+    fn authenticate(raw_token: str, run_id: Option<str>) -> VerifiedAuth fails { todo.core.AuthFailed, todo.core.StoreError }
+    fn authenticate_local(is_tty: bool) -> VerifiedAuth fails { todo.core.AuthFailed }
+    fn board_meta(slug: str) -> todo.core.BoardMeta fails { todo.core.NotFound, todo.core.StoreError }
+    fn card_meta(id: u64) -> todo.core.CardPolicyMeta fails { todo.core.NotFound, todo.core.StoreError }
+
+    fn list_boards(move auth: VerifiedAuth) -> Vec<todo.core.BoardSummary> fails { todo.core.PolicyDenied, todo.core.StoreError }
+    fn board_cards(move auth: VerifiedAuth, slug: str, q: todo.core.CardQuery) -> todo.core.BoardSnapshot fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError }
+    fn get_card(move auth: VerifiedAuth, id: u64) -> todo.core.CardDetail fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError }
+    fn human_inbox(move auth: VerifiedAuth, since_iso: Option<str>) -> todo.core.InboxBriefing fails { todo.core.PolicyDenied, todo.core.StoreError }
+    fn events_since(move auth: VerifiedAuth, slug: str, since_id: u64, limit: u64, wait_secs: u64) -> Vec<todo.core.Event> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError }
+
+    fn claim_next(move auth: VerifiedAuth, slug: str, req: todo.core.ClaimNextReq) -> Option<todo.core.ClaimedCard> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError }
+    fn claim_card(move auth: VerifiedAuth, id: u64, req: todo.core.ClaimReq) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError }
+    fn renew_claim(move auth: VerifiedAuth, id: u64, ttl_secs: u64) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError }
+    fn release_claim(move auth: VerifiedAuth, id: u64) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.StoreError }
+    fn handoff_to_human(move auth: VerifiedAuth, id: u64, req: todo.core.HandoffReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError }
+    fn approve_card(move auth: VerifiedAuth, id: u64, req: todo.core.ApproveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.Validation, todo.core.StoreError }
+
+    fn ensure_board(move auth: VerifiedAuth, spec: todo.core.BoardSpec) -> todo.core.Board fails { todo.core.PolicyDenied, todo.core.Validation, todo.core.StoreError }
+    fn upsert_by_key(move auth: VerifiedAuth, slug: str, key: str, draft: todo.core.CardDraft, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError }
+    fn upsert_outreach(move auth: VerifiedAuth, slug: str, key: str, move card: todo.core.AuditedCard, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError }
+    fn patch_card(move auth: VerifiedAuth, id: u64, patch: todo.core.CardPatch) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.GateRejected, todo.core.BurstExceeded, todo.core.StoreError }
+    fn move_card(move auth: VerifiedAuth, id: u64, dest: todo.core.MoveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError }
+    fn set_dep(move auth: VerifiedAuth, card_id: u64, blocked_by: u64, remove: bool) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.CycleDetected, todo.core.StoreError }
+    fn delete_card(move auth: VerifiedAuth, id: u64, purge: bool, reason: str) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError }
+    fn add_comment(move auth: VerifiedAuth, id: u64, req: todo.core.CommentReq) -> todo.core.Comment fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError }
+    fn tidy_board(move auth: VerifiedAuth, slug: str, older_than_secs: u64) -> todo.core.TidyReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.BurstExceeded, todo.core.StoreError }
+    fn undo_event(move auth: VerifiedAuth, event_id: u64) -> todo.core.UndoReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.StoreError }
+    fn rollback_actor(move auth: VerifiedAuth, target_actor: str, since_iso: str, dry_run: bool) -> todo.core.RollbackReport fails { todo.core.PolicyDenied, todo.core.StoreError }
+}
+
+pub service todo.store.BurstTracker {
+    fn check_and_tick(actor_id: str, limit_per_min: u64) fails { todo.core.BurstExceeded }
+}

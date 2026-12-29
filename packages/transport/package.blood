@@ -1,0 +1,9 @@
+Package {
+    name: "todo.transport"
+    deps: [
+        Dep { name: "todo.core" }
+        Dep { name: "todo.store", caps: [.Clock, .Fs, .Stdio, .Env, .Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
+}

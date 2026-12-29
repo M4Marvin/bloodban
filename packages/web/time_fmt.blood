@@ -1,0 +1,231 @@
+/// Pure human date/time formatting for the todo SPA (no effects, no panics).
+namespace todo.web
+
+@derive(Copy, Eq, Show)
+pub enum DueTone {
+    Overdue
+    Today
+    Soon
+    Normal
+}
+
+pub struct DueLabel {
+    pub text: str
+    pub tone: DueTone
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn parse_fixed(s: str, at: u64, width: u64) -> Option<i64> {
+    if at + width > s.len() { return .None }
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < width {
+        let b = s.byte(at + i)
+        if !is_digit(b) { return .None }
+        v = v * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    .Some(v)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64) -> CivilDate {
+    let z: i64 = days + 719468
+    let era: i64 = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    CivilDate { year, month: m, day: d }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CivilDate {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -(((- a) + b - 1) / b) }
+}
+
+/// Parses RFC 3339 timestamps with Z / +HH:MM / -HH:MM offsets, plus date-only
+/// YYYY-MM-DD (UTC midnight). Returns whole Unix seconds; malformed input is `.None`.
+pub fn parse_rfc3339_secs(iso: str) -> Option<i64> {
+    let t = iso.trim()
+    let n = t.len()
+    if n < 10 { return .None }
+    if t.byte(4) != '-' || t.byte(7) != '-' { return .None }
+    let year = parse_fixed(t, 0, 4) ?? return .None
+    let month = parse_fixed(t, 5, 2) ?? return .None
+    let day = parse_fixed(t, 8, 2) ?? return .None
+    if month < 1 || month > 12 { return .None }
+    if day < 1 || day > days_in_month(year, month) { return .None }
+    let days = days_from_civil(year, month, day)
+    let secs: i64 = days * 86400
+    if n == 10 { return .Some(secs) }
+    if n < 19 { return .None }
+    let sep = t.byte(10)
+    if sep != 'T' && sep != 't' { return .None }
+    if t.byte(13) != ':' || t.byte(16) != ':' { return .None }
+    let hh = parse_fixed(t, 11, 2) ?? return .None
+    let mm = parse_fixed(t, 14, 2) ?? return .None
+    let ss = parse_fixed(t, 17, 2) ?? return .None
+    if hh > 23 || mm > 59 || ss > 60 { return .None }
+    let mut_secs: i64 = secs + hh * 3600 + mm * 60 + ss
+    let i: u64 = 19
+    if i < n && t.byte(i) == '.' {
+        let start = i + 1
+        let j = start
+        while j < n && is_digit(t.byte(j)) { j += 1 }
+        if j == start { return .None }
+        return parse_zone(t, j, mut_secs)
+    }
+    parse_zone(t, i, mut_secs)
+}
+
+fn parse_zone(t: str, at: u64, secs: i64) -> Option<i64> {
+    let n = t.len()
+    if at >= n { return .Some(secs) }
+    let z = t.byte(at)
+    if z == 'Z' || z == 'z' {
+        if at + 1 != n { return .None }
+        return .Some(secs)
+    }
+    if z != '+' && z != '-' { return .None }
+    if at + 6 != n { return .None }
+    if t.byte(at + 3) != ':' { return .None }
+    let oh = parse_fixed(t, at + 1, 2) ?? return .None
+    let om = parse_fixed(t, at + 4, 2) ?? return .None
+    if oh > 23 || om > 59 { return .None }
+    let off = oh * 3600 + om * 60
+    if z == '+' { .Some(secs - off) } else { .Some(secs + off) }
+}
+
+fn month_name(m: i64) -> str {
+    if m == 1 { "Jan" }
+    else if m == 2 { "Feb" }
+    else if m == 3 { "Mar" }
+    else if m == 4 { "Apr" }
+    else if m == 5 { "May" }
+    else if m == 6 { "Jun" }
+    else if m == 7 { "Jul" }
+    else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" }
+    else if m == 10 { "Oct" }
+    else if m == 11 { "Nov" }
+    else if m == 12 { "Dec" }
+    else { "?" }
+}
+
+fn pad_i64(mut out: str, v: i64, width: u64) -> () {
+    if v < 0 {
+        out.push("-")
+        pad_u64(mut out, (- v).to_u64(), width - 1)
+    } else {
+        pad_u64(mut out, v.to_u64(), width)
+    }
+}
+
+fn pad_u64(mut out: str, v: u64, width: u64) -> () {
+    let digits: u64 = 1
+    let tmp = v
+    while tmp >= 10 {
+        tmp /= 10
+        digits += 1
+    }
+    let pad = width
+    while pad > digits {
+        out.push("0")
+        pad -= 1
+    }
+    std.text.push_u64(mut out, v)
+}
+
+priv const IST_OFFSET_SECS: i64 = 19800
+
+/// Short human relative time: `just now`, `4m ago`, `2h ago`, `3d ago`, or `Dec 28`.
+pub fn format_relative(iso: str, now_ms: i64) -> str {
+    let unix = parse_rfc3339_secs(iso) ?? return iso.clone()
+    let diff_ms = now_ms - unix * 1000
+    if diff_ms < 0 { return "just now" }
+    let secs = diff_ms / 1000
+    if secs < 60 { return "just now" }
+    if secs < 3600 { return "${secs / 60}m ago" }
+    if secs < 86400 { return "${secs / 3600}h ago" }
+    if secs < 7 * 86400 { return "${secs / 86400}d ago" }
+    let d = civil_from_days(floor_div(unix + IST_OFFSET_SECS, 86400))
+    "${month_name(d.month)} ${d.day}"
+}
+
+/// Human due label plus tone. Malformed input falls back to the raw text as Normal.
+pub fn format_due(iso: str, now_ms: i64) -> DueLabel {
+    let unix = parse_rfc3339_secs(iso) ?? return DueLabel { text: iso.clone(), tone: .Normal }
+    let today = floor_div(floor_div(now_ms, 1000) + IST_OFFSET_SECS, 86400)
+    let due_day = floor_div(unix + IST_OFFSET_SECS, 86400)
+    let diff = due_day - today
+    if diff < 0 {
+        return DueLabel { text: "Overdue ${(- diff)}d", tone: .Overdue }
+    }
+    if diff == 0 {
+        return DueLabel { text: "Due today", tone: .Today }
+    }
+    if diff == 1 {
+        return DueLabel { text: "Due tomorrow", tone: .Soon }
+    }
+    let d = civil_from_days(due_day)
+    DueLabel { text: "Due ${month_name(d.month)} ${d.day}", tone: .Normal }
+}
+
+/// Live lease countdown: `9m left`, `<1m left`, `Expired`.
+pub fn format_lease_remaining(expires_unix: i64, now_ms: i64) -> str {
+    let rem_ms = expires_unix * 1000 - now_ms
+    if rem_ms <= 0 { return "Expired" }
+    let rem_s = rem_ms / 1000
+    if rem_s < 60 { return "<1m left" }
+    "${rem_s / 60}m left"
+}
+
+/// RFC 3339 preset at 18:00 in the server's +05:30 fixed offset, `days_ahead` from today.
+pub fn due_preset_iso(now_ms: i64, days_ahead: i64) -> str {
+    let local_s = floor_div(now_ms, 1000) + IST_OFFSET_SECS
+    let days = floor_div(local_s, 86400) + days_ahead
+    let d = civil_from_days(days)
+    let out: str = ""
+    pad_i64(mut out, d.year, 4)
+    out.push("-")
+    pad_u64(mut out, d.month.to_u64(), 2)
+    out.push("-")
+    pad_u64(mut out, d.day.to_u64(), 2)
+    out.push("T18:00:00+05:30")
+    out
+}

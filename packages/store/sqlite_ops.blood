@@ -1,0 +1,1541 @@
+namespace todo.store
+
+pub fn list_boards_db(
+    mut db: bsqlite.Database,
+    scope: todo.core.ScopeBoards,
+) -> Vec<todo.core.BoardSummary> needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT ${BOARD_COLS} FROM boards ORDER BY position ASC, id ASC", [])?
+    let out: Vec<todo.core.BoardSummary> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let b = board_from_row(row)?
+            if !board_allowed(scope, b.slug) { continue }
+            let cols = board_columns(mut db, b.id)?
+            let cnt = q(mut db, "SELECT COUNT(*) FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND c.deleted_at IS NULL AND col.kind != 'done'", [p_u64(b.id)])?
+            let open_count = if cnt.get(0) is .Some(r) { ival(r, 0).to_u64() } else { 0 }
+            out.push(todo.core.BoardSummary { board: b, columns: cols, open_count })
+        }
+    }
+    out
+}
+
+pub fn summary_from_row(
+    mut db: bsqlite.Database,
+    row: view bsqlite.OutRow,
+    board_slug: str,
+) -> todo.core.CardSummary needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let card = card_from_row(row)?
+    let col_slug = sval(row, 25)
+    let col_kind = todo.core.parse_column_kind(sval(row, 26))
+    let steps_done: u64 = 0
+    for st in card.steps {
+        if st.done { steps_done += 1 }
+    }
+    let claim: Option<todo.core.ClaimInfo> = if card.claim_actor is .Some(actor) {
+        Option.Some(todo.core.ClaimInfo {
+            actor: actor.clone()
+            run_id: card.claim_run_id.clone()
+            expires_unix: card.claim_expires_at ?? 0
+        })
+    } else {
+        Option.None
+    }
+    todo.core.CardSummary {
+        id: card.id
+        board_slug: board_slug.clone()
+        column_slug: col_slug
+        column_kind: col_kind
+        external_key: card.external_key.clone()
+        title: card.title.clone()
+        tags: card.tags.clone()
+        starred: card.starred
+        due_at: card.due_at.clone()
+        rank: card.rank
+        version: card.version
+        assignee_kind: card.assignee_kind
+        needs_human: card.needs_human
+        claim
+        blocked_by: card_deps_blocked_by(mut db, card.id)?
+        steps_done
+        steps_total: card.steps.len()
+        updated_by: card.updated_by.clone()
+        updated_at: card.updated_at.clone()
+    }
+}
+
+pub fn escape_like(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92 || b == '%' || b == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn board_cards_db(
+    mut db: bsqlite.Database,
+    slug: str,
+    filters: todo.core.CardQuery,
+) -> todo.core.BoardSnapshot needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.StoreError } {
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    let cols = board_columns(mut db, board.id)?
+    let sql = "SELECT ${CARD_COLS}, col.slug, col.kind FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND c.deleted_at IS NULL"
+    let params: Vec<bsqlite.OwnedVal> = [p_u64(board.id)]
+    if !filters.include_done {
+        sql.push(" AND col.kind != 'done'")
+    }
+    if filters.column is .Some(cs) {
+        sql.push(" AND col.slug = ?")
+        params.push(p_text(cs))
+    }
+    if filters.needs_human {
+        sql.push(" AND c.needs_human = 1")
+    }
+    if filters.unclaimed_only {
+        sql.push(" AND (c.claim_actor IS NULL OR c.claim_expires_at IS NULL OR c.claim_expires_at <= ?)")
+        params.push(p_int(now_unix()))
+    }
+    if filters.q is .Some(term) {
+        let pat = "%${escape_like(term)}%"
+        sql.push(r" AND (c.title LIKE ? ESCAPE '\' OR c.body_md LIKE ? ESCAPE '\')")
+        params.push(p_text(pat.clone()))
+        params.push(p_text(pat))
+    }
+    if filters.tag is .Some(tag) {
+        sql.push(r" AND c.tags_json LIKE ? ESCAPE '\'")
+        params.push(p_text("%\"name\":\"${escape_like(tag)}\"%"))
+    }
+    sql.push(" ORDER BY c.starred DESC, c.rank ASC, c.id ASC")
+    let rs = q(mut db, sql, params.view_of())?
+    let cards: Vec<todo.core.CardSummary> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            cards.push(summary_from_row(mut db, row, board.slug)?)
+        }
+    }
+    todo.core.BoardSnapshot { board, columns: cols, cards }
+}
+
+pub fn get_card_db(
+    mut db: bsqlite.Database,
+    id: u64,
+) -> todo.core.CardDetail needs { std.sys.Fs } fails { todo.core.NotFound, todo.core.StoreError } {
+    load_card_detail(mut db, id)?
+}
+
+pub fn events_db(
+    mut db: bsqlite.Database,
+    slug: str,
+    since_id: u64,
+    limit: u64,
+) -> Vec<todo.core.Event> needs { std.sys.Fs } fails { todo.core.NotFound, todo.core.StoreError } {
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    let lim = if limit == 0 { 100 } else { limit }
+    let rs = q(
+        mut db,
+        "SELECT e.id, e.board_id, e.card_id, e.external_key, e.kind, e.actor, e.run_id, e.reason,
+                e.idempotency_key, e.from_col, e.to_col, e.to_kind, e.before_version, e.after_version,
+                e.before_json, e.after_json, e.created_at, b.slug
+         FROM events e JOIN boards b ON b.id = e.board_id
+         WHERE e.board_id = ? AND e.id > ? ORDER BY e.id ASC LIMIT ?",
+        [p_u64(board.id), p_u64(since_id), p_u64(lim)],
+    )?
+    let out: Vec<todo.core.Event> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) { out.push(event_from_row(row)) }
+    }
+    out
+}
+
+pub fn human_inbox_db(
+    mut db: bsqlite.Database,
+    scope: todo.core.ScopeBoards,
+    since_iso: Option<str>,
+) -> todo.core.InboxBriefing needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    let now = now_unix()
+    let since = match since_iso {
+        .Some(s) => s.clone()
+        .None => format_utc(now - 12 * 3600)
+    }
+    let needs_human: Vec<todo.core.CardSummary> = []
+    let rs = q(
+        mut db,
+        "SELECT ${CARD_COLS}, col.slug, col.kind FROM cards c JOIN columns col ON col.id = c.column_id
+         WHERE c.deleted_at IS NULL AND c.needs_human = 1 ORDER BY c.updated_at DESC, c.id ASC",
+        [],
+    )?
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let card = card_from_row(row)?
+            let bf = find_board_by_id(mut db, card.board_id)?
+            if bf is .Some(b) && board_allowed(scope, b.slug) {
+                needs_human.push(summary_from_row(mut db, row, b.slug)?)
+            }
+        }
+    }
+    let morning_plate: Vec<todo.core.CardSummary> = []
+    let bf = find_board(mut db, "morning-plate")?
+    if bf is .Some(b) && board_allowed(scope, b.slug) {
+        let rs2 = q(
+            mut db,
+            "SELECT ${CARD_COLS}, col.slug, col.kind FROM cards c JOIN columns col ON col.id = c.column_id
+             WHERE c.board_id = ? AND c.deleted_at IS NULL AND col.kind IN ('active', 'waiting')
+             ORDER BY c.starred DESC, c.rank ASC, c.id ASC LIMIT 3",
+            [p_u64(b.id)],
+        )?
+        for i in 0..rs2.len() {
+            if rs2.get(i) is .Some(row) {
+                morning_plate.push(summary_from_row(mut db, row, b.slug)?)
+            }
+        }
+    }
+    let digest: Vec<todo.core.DigestRow> = []
+    let actors: Vec<str> = []
+    let moved: Vec<u64> = []
+    let handoffs: Vec<u64> = []
+    let patches: Vec<u64> = []
+    let rs3 = q(
+        mut db,
+        "SELECT e.actor, e.kind, b.slug FROM events e JOIN boards b ON b.id = e.board_id WHERE e.created_at >= ? ORDER BY e.id",
+        [p_text(since)],
+    )?
+    for i in 0..rs3.len() {
+        if rs3.get(i) is .Some(row) {
+            let actor = sval(row, 0)
+            let kind = sval(row, 1)
+            let bslug = sval(row, 2)
+            if !board_allowed(scope, bslug) { continue }
+            let idx = index_of_str(actors, actor.clone())
+            if idx >= actors.len() {
+                actors.push(actor)
+                moved.push(0)
+                handoffs.push(0)
+                patches.push(0)
+            }
+            let ai = idx
+            if kind == "moved" { moved[ai] += 1 }
+            else if kind == "handoff" { handoffs[ai] += 1 }
+            else if kind == "patched" { patches[ai] += 1 }
+        }
+    }
+    for i in 0..actors.len() {
+        digest.push(todo.core.DigestRow {
+            actor: actors[i].clone()
+            moved: moved[i]
+            handoffs: handoffs[i]
+            patches: patches[i]
+            conflicts: 0
+            burst_trips: 0
+        })
+    }
+    todo.core.InboxBriefing { needs_human, morning_plate, agent_digest: digest }
+}
+
+fn index_of_str(xs: Vec<str>, v: str) -> u64 {
+    for i in 0..xs.len() {
+        if xs[i] == v { return i }
+    }
+    xs.len()
+}
+
+pub fn board_meta_db(
+    mut db: bsqlite.Database,
+    slug: str,
+) -> todo.core.BoardMeta needs { std.sys.Fs } fails { todo.core.NotFound, todo.core.StoreError } {
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    todo.core.BoardMeta {
+        id: board.id
+        slug: board.slug
+        policy: board.policy
+        human_only_cols: board.human_only_cols
+        wip_limit: board.wip_limit
+    }
+}
+
+pub fn card_meta_db(
+    mut db: bsqlite.Database,
+    id: u64,
+) -> todo.core.CardPolicyMeta needs { std.sys.Fs } fails { todo.core.NotFound, todo.core.StoreError } {
+    let cf = find_card_row(mut db, id)?
+    let card = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let bf = find_board_by_id(mut db, card.board_id)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board not found" }
+    }
+    let colf = find_column_by_id(mut db, card.column_id)?
+    let col = match colf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "column not found" }
+    }
+    todo.core.CardPolicyMeta {
+        card_id: id
+        board_slug: board.slug
+        board_policy: board.policy
+        version: card.version
+        last_actor: card.updated_by.clone()
+        claim_actor: card.claim_actor
+        claim_expires_at: card.claim_expires_at
+        column_slug: col.slug
+        column_kind: col.kind
+    }
+}
+
+pub fn ensure_board_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    spec: todo.core.BoardSpec,
+) -> todo.core.Board needs { std.sys.Fs, std.sys.Clock } fails { todo.core.Validation, todo.core.StoreError } {
+    if !valid_slug(spec.slug) {
+        fail todo.core.Validation { message: "invalid board slug '${spec.slug}'", hint: "Use lowercase [a-z0-9-]" }
+    }
+    let now = now_iso()
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let existing = find_board(mut db, spec.slug)?
+    let board_id: u64 = 0
+    if existing is .Some(b) {
+        board_id = b.id
+        let _ = x(
+            mut db,
+            "UPDATE boards SET title = ?, policy = ?, wip_limit = ?, human_only_cols_json = ? WHERE id = ?",
+            [
+                p_text(spec.title),
+                p_text(todo.core.board_policy_slug(spec.policy)),
+                p_opt_u64(spec.wip_limit),
+                p_text(encode_str_vec(spec.human_only_cols)),
+                p_u64(b.id),
+            ],
+        )?
+    } else {
+        let _ = x(
+            mut db,
+            "INSERT INTO boards(slug, title, policy, wip_limit, human_only_cols_json, position, archived, created_at)
+             VALUES (?, ?, ?, ?, ?, 1000.0, 0, ?)",
+            [
+                p_text(spec.slug),
+                p_text(spec.title),
+                p_text(todo.core.board_policy_slug(spec.policy)),
+                p_opt_u64(spec.wip_limit),
+                p_text(encode_str_vec(spec.human_only_cols)),
+                p_text(now.clone()),
+            ],
+        )?
+        board_id = db.last_insert_rowid().to_u64()
+    }
+    let _ = x(mut db, "UPDATE columns SET is_default = 0 WHERE board_id = ?", [p_u64(board_id)])?
+    let default_idx = 0
+    for i in 0..spec.columns.len() {
+        let cs = spec.columns[i]
+        let pos = ((i + 1) * 100).to_f64()
+        let existing_col = find_column(mut db, board_id, cs.slug)?
+        if existing_col is .Some(c) {
+            let _ = x(
+                mut db,
+                "UPDATE columns SET title = ?, kind = ?, is_default = ?, position = ? WHERE id = ?",
+                [
+                    p_text(cs.title),
+                    p_text(todo.core.column_kind_slug(cs.kind)),
+                    p_bool(cs.is_default),
+                    p_real(pos),
+                    p_u64(c.id),
+                ],
+            )?
+        } else {
+            let _ = x(
+                mut db,
+                "INSERT INTO columns(board_id, slug, title, kind, is_default, position) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    p_u64(board_id),
+                    p_text(cs.slug),
+                    p_text(cs.title),
+                    p_text(todo.core.column_kind_slug(cs.kind)),
+                    p_bool(cs.is_default),
+                    p_real(pos),
+                ],
+            )?
+        }
+    }
+    if spec.columns.len() > 0 {
+        let has_default = find_default_flag(mut db, board_id)?
+        if !has_default {
+            let col = find_column(mut db, board_id, spec.columns[default_idx].slug)?
+            if col is .Some(c) {
+                let _ = x(mut db, "UPDATE columns SET is_default = 1 WHERE id = ?", [p_u64(c.id)])?
+            }
+        }
+    }
+    let bf = find_board_by_id(mut db, board_id)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.StoreError { message: "board disappeared" }
+    }
+    log_event(mut db, NewEvent {
+        board_id
+        card_id: .None
+        external_key: .None
+        kind: "board_ensured"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: ""
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .None
+        after_version: .None
+        before_json: .None
+        after_json: .Some(std.json.encode(board))
+        created_at: now
+    })?
+    commit_immediate(mut db)?
+    board
+}
+
+fn find_default_flag(mut db: bsqlite.Database, board_id: u64) -> bool needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT COUNT(*) FROM columns WHERE board_id = ? AND is_default = 1", [p_u64(board_id)])?
+    if rs.get(0) is .Some(r) { ival(r, 0) > 0 } else { false }
+}
+
+pub fn valid_slug(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn upsert_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    slug: str,
+    key: str,
+    draft: todo.core.CardDraft,
+    idem: Option<str>,
+) -> todo.core.UpsertOutcome needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    if idem is .Some(k) {
+        let prev = idempotent_event(mut db, stamp.actor_id.clone(), .Some(k.clone()))?
+        if prev is .Some(ev) {
+            commit_immediate(mut db)?
+            if ev.card_id is .Some(cid) {
+                let detail = load_card_detail(mut db, cid)?
+                return todo.core.UpsertOutcome { card: detail, created: false, idempotent_replay: true }
+            }
+            fail todo.core.Validation { message: "idempotency key has no card result", hint: "Use a new key" }
+        }
+    }
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    let now = now_iso()
+    let col_slug = match draft.column.clone() {
+        .Some(cs) => cs
+        .None => ""
+    }
+    let existing_rs = q(
+        mut db,
+        "SELECT ${CARD_COLS} FROM cards c WHERE c.board_id = ? AND c.external_key = ?",
+        [p_u64(board.id), p_text(key)],
+    )?
+    let existing_row = existing_rs.get(0)
+    if existing_row is .Some(row) {
+        let orig = card_from_row(row)?
+        if orig.deleted_at is .Some(_) {
+            fail todo.core.NotFound { message: "card for key '${key}' was deleted; use undo to restore it" }
+        }
+        let dest_col_id = orig.column_id
+        if !col_slug.is_empty() {
+            let cf = find_column(mut db, board.id, col_slug)?
+            let col = match cf {
+                .Some(c) => c
+                .None => fail todo.core.Validation { message: "column '${col_slug}' not found", hint: "Use an existing column slug" }
+            }
+            dest_col_id = col.id
+        }
+        let next_col = find_column_by_id(mut db, dest_col_id)?
+        let dest = match next_col {
+            .Some(c) => c
+            .None => fail todo.core.StoreError { message: "column missing" }
+        }
+        if stamp.is_agent {
+            for c in board.human_only_cols {
+                if c == dest.slug {
+                    fail todo.core.PolicyDenied { code: "HUMAN_ONLY_COLUMN", message: "agents cannot place cards in '${dest.slug}'", hint: "Call card_handoff instead." }
+                }
+            }
+            if orig.deleted_at is .None && draft.expect_version is .None {
+                fail todo.core.Validation { message: "agents must pass expect_version when updating an existing card", hint: "Read the card and pass expect_version" }
+            }
+        }
+        if !stamp.is_human && board.wip_limit is .Some(limit) && dest.kind is .Active {
+            if active_waiting_count(mut db, board.id, orig.id)? >= limit {
+                fail todo.core.GateRejected { rule: "PLATE_CAP", message: "board WIP limit of ${limit} reached", hint: "Finish, skip, or park an existing card first" }
+            }
+        }
+        let now_u = now_unix()
+        check_occ_and_lease(orig.clone(), draft.expect_version, stamp.clone(), now_u)?
+        let next_rank = draft.rank ?? orig.rank
+        let next_due: Option<str> = match draft.due_at {
+            .Some(d) => Option.Some(d.clone())
+            .None => orig.due_at.clone()
+        }
+        let updated = orig.clone()
+        updated.title = draft.title.clone()
+        updated.body_md = draft.body_md.clone()
+        updated.steps = draft.steps.clone()
+        updated.tags = draft.tags.clone()
+        updated.meta_json = draft.meta_json.clone()
+        updated.starred = draft.starred
+        updated.due_at = next_due
+        updated.rank = next_rank
+        updated.assignee_kind = draft.assignee_kind
+        updated.column_id = dest.id
+        updated.closed_at = if dest.kind is .Done { .Some(now.clone()) } else { .None }
+        updated.deleted_at = .None
+        updated.version = orig.version + 1
+        updated.updated_by = stamp.actor_id.clone().clone()
+        updated.updated_at = now.clone()
+        update_card_full(mut db, updated)?
+        let detail = load_card_detail(mut db, orig.id)?
+        log_event(mut db, NewEvent {
+            board_id: board.id
+            card_id: .Some(orig.id)
+            external_key: .Some(key.clone())
+            kind: "patched"
+            actor: stamp.actor_id.clone().clone()
+            run_id: stamp.run_id.clone().clone()
+            reason: "upsert"
+            idempotency_key: idem.clone()
+            from_col: .None
+            to_col: .Some(dest.slug)
+            to_kind: .Some(todo.core.column_kind_slug(dest.kind))
+            before_version: .Some(orig.version)
+            after_version: .Some(updated.version)
+            before_json: .Some(std.json.encode(orig))
+            after_json: .Some(std.json.encode(updated))
+            created_at: now
+        })?
+        commit_immediate(mut db)?
+        return todo.core.UpsertOutcome { card: detail, created: false, idempotent_replay: false }
+    }
+    let target_col = if col_slug.is_empty() {
+        let df = default_column(mut db, board.id)?
+        match df {
+            .Some(c) => c
+            .None => fail todo.core.Validation { message: "board has no default column", hint: "Run board ensure with columns" }
+        }
+    } else {
+        let cf = find_column(mut db, board.id, col_slug)?
+        match cf {
+            .Some(c) => c
+            .None => fail todo.core.Validation { message: "column '${col_slug}' not found", hint: "Use an existing column slug" }
+        }
+    }
+    if stamp.is_agent {
+        for c in board.human_only_cols {
+            if c == target_col.slug {
+                fail todo.core.PolicyDenied { code: "HUMAN_ONLY_COLUMN", message: "agents cannot place cards in '${target_col.slug}'", hint: "Call card_handoff instead." }
+            }
+        }
+    }
+    if !stamp.is_human && board.wip_limit is .Some(limit) && target_col.kind is .Active {
+        if active_waiting_count(mut db, board.id, 0)? >= limit {
+            fail todo.core.GateRejected { rule: "PLATE_CAP", message: "board WIP limit of ${limit} reached", hint: "Finish, skip, or park an existing card first" }
+        }
+    }
+    let computed_rank = draft.rank ?? compute_next_rank(mut db, board.id, target_col.id)?
+    let closed_at: Option<str> = if target_col.kind is .Done { Option.Some(now.clone()) } else { Option.None }
+    let _ = x(
+        mut db,
+        "INSERT INTO cards(board_id, column_id, external_key, title, body_md, steps_json, tags_json, meta_json,
+          starred, due_at, rank, version, assignee_kind, needs_human, human_prompt_json, created_by, updated_by,
+          created_at, updated_at, closed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, '', ?, ?, ?, ?, ?)",
+        [
+            p_u64(board.id),
+            p_u64(target_col.id),
+            p_text(key),
+            p_text(draft.title),
+            p_text(draft.body_md),
+            p_text(encode_steps(draft.steps)),
+            p_text(encode_tags(draft.tags)),
+            p_text(draft.meta_json),
+            p_bool(draft.starred),
+            p_opt_text(draft.due_at),
+            p_real(computed_rank),
+            p_text(todo.core.assignee_slug(draft.assignee_kind)),
+            p_text(stamp.actor_id.clone()),
+            p_text(stamp.actor_id.clone().clone()),
+            p_text(now.clone()),
+            p_text(now.clone()),
+            p_opt_text(closed_at),
+        ],
+    )?
+    let card_id = db.last_insert_rowid().to_u64()
+    let detail = load_card_detail(mut db, card_id)?
+    let created_card = detail.card.clone()
+    log_event(mut db, NewEvent {
+        board_id: board.id
+        card_id: .Some(card_id)
+        external_key: .Some(key.clone())
+        kind: "created"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: ""
+        idempotency_key: idem.clone()
+        from_col: .None
+        to_col: .Some(target_col.slug)
+        to_kind: .Some(todo.core.column_kind_slug(target_col.kind))
+        before_version: .None
+        after_version: .Some(1)
+        before_json: .None
+        after_json: .Some(std.json.encode(created_card))
+        created_at: now
+    })?
+    commit_immediate(mut db)?
+    todo.core.UpsertOutcome { card: detail, created: true, idempotent_replay: false }
+}
+
+fn active_waiting_count(mut db: bsqlite.Database, board_id: u64, exclude_id: u64) -> u64 needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT COUNT(*) FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND c.deleted_at IS NULL AND col.kind = 'active' AND c.id != ?", [p_u64(board_id), p_u64(exclude_id)])?
+    if rs.get(0) is .Some(r) { ival(r, 0).to_u64() } else { 0 }
+}
+
+fn compute_next_rank(mut db: bsqlite.Database, board_id: u64, col_id: u64) -> f64 needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT COALESCE(MAX(rank), 0.0) FROM cards WHERE board_id = ? AND column_id = ? AND deleted_at IS NULL", [p_u64(board_id), p_u64(col_id)])?
+    if rs.get(0) is .Some(r) { fval(r, 0) + 1000.0 } else { 1000.0 }
+}
+
+fn check_occ_and_lease(
+    card: todo.core.Card,
+    expect_version: Option<u64>,
+    stamp: todo.core.AuthStamp,
+    now: i64,
+) fails { todo.core.Conflict, todo.core.LeaseHeld } {
+    if expect_version is .Some(v) {
+        if v != card.version {
+            fail todo.core.Conflict {
+                card_id: card.id
+                expected_version: v
+                current_version: card.version
+                last_actor: card.updated_by.clone()
+            }
+        }
+    }
+    if !stamp.is_human && card.claim_actor is .Some(holder) && holder != stamp.actor_id.clone() {
+        if card.claim_expires_at is .Some(exp) && exp > now {
+            fail todo.core.LeaseHeld {
+                card_id: card.id
+                holder: holder.clone()
+                expires_in_secs: exp - now
+            }
+        }
+    }
+}
+
+pub fn patch_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    patch: todo.core.CardPatch,
+) -> todo.core.Card needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    if patch.idempotency_key is .Some(k) {
+        let prev = idempotent_event(mut db, stamp.actor_id.clone(), .Some(k.clone()))?
+        if prev is .Some(ev) {
+            commit_immediate(mut db)?
+            if ev.after_json is .Some(js) {
+                let out = try { std.json.decode<todo.core.Card>(js)? } catch { _ => fail todo.core.StoreError { message: "bad after_json" } }
+                return out
+            }
+            fail todo.core.StoreError { message: "idempotent event has no card snapshot" }
+        }
+    }
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now = now_iso()
+    let now_u = now_unix()
+    check_occ_and_lease(orig.clone(), patch.expect_version, stamp.clone(), now_u)?
+    let updated = todo.core.apply_patch(orig.clone(), patch.clone(), stamp.actor_id.clone(), now.clone())
+    if stamp.is_human && orig.claim_actor is .Some(_) && todo.core.is_lease_active(orig.clone(), now_u) {
+        updated.claim_actor = .None
+        updated.claim_run_id = .None
+        updated.claim_expires_at = .None
+    }
+    update_card_full(mut db, updated.clone())?
+    let cf2 = find_card_row(mut db, id)?
+    let after = match cf2 {
+        .Some(c) => c
+        .None => fail todo.core.StoreError { message: "card vanished" }
+    }
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "patched"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: patch.reason.clone()
+        idempotency_key: patch.idempotency_key.clone()
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(after.clone()))
+        created_at: now
+    })?
+    commit_immediate(mut db)?
+    after
+}
+
+pub fn move_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    dest: todo.core.MoveReq,
+) -> todo.core.Card needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    if dest.idempotency_key is .Some(k) {
+        let prev = idempotent_event(mut db, stamp.actor_id.clone(), .Some(k.clone()))?
+        if prev is .Some(ev) {
+            commit_immediate(mut db)?
+            if ev.after_json is .Some(js) {
+                let out = try { std.json.decode<todo.core.Card>(js)? } catch { _ => fail todo.core.StoreError { message: "bad after_json" } }
+                return out
+            }
+            fail todo.core.StoreError { message: "idempotent event has no card snapshot" }
+        }
+    }
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let old_colf = find_column_by_id(mut db, orig.column_id)?
+    let old_col = match old_colf {
+        .Some(c) => c
+        .None => fail todo.core.StoreError { message: "column missing" }
+    }
+    let dcolf = find_column(mut db, orig.board_id, dest.column)?
+    let dcol = match dcolf {
+        .Some(c) => c
+        .None => fail todo.core.Validation { message: "column '${dest.column}' not found", hint: "Use an existing column slug" }
+    }
+    let now = now_iso()
+    let now_u = now_unix()
+    check_occ_and_lease(orig.clone(), dest.expect_version, stamp.clone(), now_u)?
+    let new_rank = dest.rank ?? orig.rank
+    let updated = todo.core.apply_move(orig.clone(), dcol.clone(), new_rank, stamp.actor_id.clone(), now.clone())
+    if stamp.is_human && orig.claim_actor is .Some(_) && todo.core.is_lease_active(orig.clone(), now_u) {
+        updated.claim_actor = .None
+        updated.claim_run_id = .None
+        updated.claim_expires_at = .None
+    }
+    update_card_full(mut db, updated.clone())?
+    let cf2 = find_card_row(mut db, id)?
+    let after = match cf2 {
+        .Some(c) => c
+        .None => fail todo.core.StoreError { message: "card vanished" }
+    }
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "moved"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: dest.reason.clone()
+        idempotency_key: dest.idempotency_key.clone()
+        from_col: .Some(old_col.slug)
+        to_col: .Some(dcol.slug)
+        to_kind: .Some(todo.core.column_kind_slug(dcol.kind))
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(after.clone()))
+        created_at: now
+    })?
+    commit_immediate(mut db)?
+    after
+}
+
+pub fn claim_card_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    req: todo.core.ClaimReq,
+) -> todo.core.ClaimReceipt needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+    if req.ttl_secs < 30 || req.ttl_secs > 3600 {
+        fail todo.core.Validation { message: "ttl_secs must be 30..3600", hint: "Use 600" }
+    }
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now = now_unix()
+    let base_card = orig.clone()
+    if orig.claim_actor is .Some(holder) {
+        if orig.claim_expires_at is .Some(exp) && exp > now {
+            if !stamp.is_human {
+                fail todo.core.LeaseHeld { card_id: id, holder: holder.clone(), expires_in_secs: exp - now }
+            }
+            base_card.claim_actor = .None
+            base_card.claim_run_id = .None
+            base_card.claim_expires_at = .None
+        }
+    }
+    let now_text = now_iso()
+    let claimed = todo.core.apply_claim(base_card.clone(), stamp.actor_id.clone(), req.run_id.clone(), now, req.ttl_secs, now_text.clone())
+    update_card_full(mut db, claimed.clone())?
+    let exp = now + req.ttl_secs.to_i64()
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "claimed"
+        actor: stamp.actor_id.clone().clone()
+        run_id: req.run_id.clone()
+        reason: ""
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(claimed.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(claimed))
+        created_at: now_text
+    })?
+    let detail = load_card_detail(mut db, id)?
+    commit_immediate(mut db)?
+    todo.core.ClaimReceipt { card: detail, lease_expires_at: exp }
+}
+
+pub fn renew_claim_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    ttl_secs: u64,
+) -> todo.core.ClaimReceipt needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+    if ttl_secs < 30 || ttl_secs > 3600 {
+        fail todo.core.Validation { message: "ttl_secs must be 30..3600", hint: "Use 600" }
+    }
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now = now_unix()
+    if orig.claim_actor is .None || orig.claim_actor != .Some(stamp.actor_id.clone().clone()) {
+        let holder = orig.claim_actor ?? ""
+        fail todo.core.LeaseHeld { card_id: id, holder, expires_in_secs: 0 }
+    }
+    let live = match orig.claim_expires_at {
+        .Some(exp) => exp > now
+        .None => false
+    }
+    if !live {
+        let holder = orig.claim_actor ?? ""
+        fail todo.core.LeaseHeld { card_id: id, holder, expires_in_secs: 0 }
+    }
+    let now_text = now_iso()
+    let updated = todo.core.apply_renew_claim(orig.clone(), now, ttl_secs)
+    update_card_full(mut db, updated.clone())?
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "renewed"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: ""
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(updated))
+        created_at: now_text
+    })?
+    let detail = load_card_detail(mut db, id)?
+    commit_immediate(mut db)?
+    todo.core.ClaimReceipt { card: detail, lease_expires_at: now + ttl_secs.to_i64() }
+}
+
+pub fn release_claim_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+) -> todo.core.Card needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.LeaseHeld, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now = now_unix()
+    if !stamp.is_human && orig.claim_actor is .Some(holder) && holder != stamp.actor_id.clone() {
+        let exp = orig.claim_expires_at ?? 0
+        if exp > now {
+            fail todo.core.LeaseHeld { card_id: id, holder: holder.clone(), expires_in_secs: exp - now }
+        }
+    }
+    let now_text = now_iso()
+    let updated = todo.core.apply_release(orig.clone(), stamp.actor_id.clone(), now_text.clone())
+    update_card_full(mut db, updated.clone())?
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "released"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: ""
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(updated.clone()))
+        created_at: now_text
+    })?
+    commit_immediate(mut db)?
+    updated
+}
+
+pub fn card_is_blocked(mut db: bsqlite.Database, card_id: u64) -> bool needs { std.sys.Fs } fails { todo.core.StoreError } {
+    let rs = q(mut db, "SELECT COUNT(*) FROM card_deps d JOIN cards blocker ON blocker.id = d.blocked_by_id JOIN columns bcol ON bcol.id = blocker.column_id WHERE d.card_id = ? AND blocker.deleted_at IS NULL AND bcol.kind != 'done'", [p_u64(card_id)])?
+    if rs.get(0) is .Some(r) { ival(r, 0) > 0 } else { false }
+}
+
+pub fn reap_expired_leases_db(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    let now = now_unix()
+    let now_text = now_iso()
+    let rs = q(mut db, "SELECT ${CARD_COLS} FROM cards c WHERE c.deleted_at IS NULL AND c.claim_actor IS NOT NULL AND c.claim_expires_at IS NOT NULL AND c.claim_expires_at <= ?", [p_int(now)])?
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let orig = card_from_row(row)?
+            let updated = todo.core.apply_release(orig.clone(), orig.updated_by.clone(), now_text.clone())
+            updated.updated_by = orig.updated_by.clone()
+            update_card_full(mut db, updated.clone())?
+            log_event(mut db, NewEvent {
+                board_id: orig.board_id
+                card_id: .Some(orig.id)
+                external_key: orig.external_key.clone()
+                kind: "lease_expired"
+                actor: orig.claim_actor.clone() ?? "system"
+                run_id: orig.claim_run_id.clone()
+                reason: ""
+                idempotency_key: .None
+                from_col: .None
+                to_col: .None
+                to_kind: .None
+                before_version: .Some(orig.version)
+                after_version: .Some(updated.version)
+                before_json: .Some(std.json.encode(orig))
+                after_json: .Some(std.json.encode(updated))
+                created_at: now_text.clone()
+            })?
+        }
+    }
+}
+
+pub fn claim_next_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    slug: str,
+    req: todo.core.ClaimNextReq,
+) -> Option<todo.core.ClaimedCard> needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Validation, todo.core.StoreError } {
+    if req.ttl_secs < 30 || req.ttl_secs > 3600 {
+        fail todo.core.Validation { message: "ttl_secs must be 30..3600", hint: "Use 600" }
+    }
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    reap_expired_leases_db(mut db)?
+    let now = now_unix()
+    let rs = match req.column {
+        .Some(col) => q(mut db, "SELECT c.id FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND col.slug = ? AND c.deleted_at IS NULL AND c.needs_human = 0 AND c.assignee_kind IN ('any', 'agent') AND col.kind IN ('active', 'in_progress') AND (c.claim_actor IS NULL OR c.claim_expires_at IS NULL OR c.claim_expires_at <= ?) ORDER BY c.starred DESC, c.rank ASC, c.id ASC", [p_u64(board.id), p_text(col), p_int(now)])?
+        .None => q(mut db, "SELECT c.id FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND c.deleted_at IS NULL AND c.needs_human = 0 AND c.assignee_kind IN ('any', 'agent') AND col.kind IN ('active', 'in_progress') AND (c.claim_actor IS NULL OR c.claim_expires_at IS NULL OR c.claim_expires_at <= ?) ORDER BY c.starred DESC, c.rank ASC, c.id ASC", [p_u64(board.id), p_int(now)])?
+    }
+    let chosen: Option<u64> = .None
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(r) {
+            let cid = ival(r, 0).to_u64()
+            if !card_is_blocked(mut db, cid)? {
+                chosen = .Some(cid)
+                break
+            }
+        }
+    }
+    let card_id = match chosen {
+        .Some(c) => c
+        .None => {
+            commit_immediate(mut db)?
+            return Option.None
+        }
+    }
+    let cf = find_card_row(mut db, card_id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.StoreError { message: "claim candidate vanished" }
+    }
+    let now_text = now_iso()
+    let claimed = todo.core.apply_claim(orig.clone(), stamp.actor_id.clone(), req.run_id.clone(), now, req.ttl_secs, now_text.clone())
+    let updated = claimed.clone()
+    if req.auto_start {
+        let cur_col = find_column_by_id(mut db, orig.column_id)?
+        if cur_col is .Some(cc) && cc.kind is .Active {
+            let cols = board_columns(mut db, board.id)?
+            for c in cols {
+                if c.kind is .InProgress {
+                    updated.column_id = c.id
+                    break
+                }
+            }
+        }
+    }
+    update_card_full(mut db, updated.clone())?
+    log_event(mut db, NewEvent {
+        board_id: board.id
+        card_id: .Some(card_id)
+        external_key: orig.external_key.clone()
+        kind: "claimed"
+        actor: stamp.actor_id.clone()
+        run_id: stamp.run_id.clone()
+        reason: ""
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(updated))
+        created_at: now_text
+    })?
+    let detail = load_card_detail(mut db, card_id)?
+    commit_immediate(mut db)?
+    Option.Some(todo.core.ClaimedCard { card: detail, lease_expires_at: now + req.ttl_secs.to_i64() })
+}
+
+pub fn handoff_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    req: todo.core.HandoffReq,
+) -> todo.core.Card needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    if req.idempotency_key is .Some(k) {
+        let prev = idempotent_event(mut db, stamp.actor_id.clone(), .Some(k.clone()))?
+        if prev is .Some(ev) {
+            commit_immediate(mut db)?
+            if ev.after_json is .Some(js) {
+                return decode_card_json(js)?
+            }
+            fail todo.core.StoreError { message: "idempotent handoff has no card snapshot" }
+        }
+    }
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now_text = now_iso()
+    check_occ_and_lease(orig.clone(), req.expect_version, stamp.clone(), now_unix())?
+    let dest_opt = if req.to_column is .Some(cs) {
+        find_column(mut db, orig.board_id, cs)?
+    } else {
+        let cols = board_columns(mut db, orig.board_id)?
+        let found: Option<todo.core.Column> = .None
+        for c in cols {
+            if c.kind is .WaitingHuman {
+                found = .Some(c.clone())
+                break
+            }
+        }
+        found
+    }
+    let prompt = todo.core.HandoffPrompt {
+        ask: req.ask.clone()
+        kind: req.kind.clone()
+        options: req.options.clone()
+        artifacts: req.artifacts.clone()
+    }
+    let updated = todo.core.apply_handoff(orig.clone(), dest_opt, prompt, stamp.actor_id.clone(), now_text.clone())
+    update_card_full(mut db, updated.clone())?
+    let _ = x(mut db,
+        "INSERT INTO comments(card_id, actor, kind, body_md, created_at) VALUES (?, ?, 'handoff', ?, ?)",
+        [p_u64(id), p_text(stamp.actor_id.clone()), p_text(req.ask), p_text(now_text.clone())])?
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "handoff"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: req.ask.clone()
+        idempotency_key: req.idempotency_key.clone()
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(updated.clone()))
+        created_at: now_text
+    })?
+    commit_immediate(mut db)?
+    updated
+}
+
+pub fn approve_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    req: todo.core.ApproveReq,
+) -> todo.core.Card needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Conflict, todo.core.Validation, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, id)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    if req.expect_version is .Some(v) && v != orig.version {
+        fail todo.core.Conflict { card_id: id, expected_version: v, current_version: orig.version, last_actor: orig.updated_by }
+    }
+    let dest_opt: Option<todo.core.Column> = if req.to_col is .Some(cs) {
+        match find_column(mut db, orig.board_id, cs)? {
+            .Some(c) => .Some(c)
+            .None => fail todo.core.Validation { message: "column not found", hint: "Use an existing column slug" }
+        }
+    } else {
+        default_column(mut db, orig.board_id)?
+    }
+    let now_text = now_iso()
+    let updated = todo.core.apply_approve(orig.clone(), dest_opt, stamp.actor_id.clone(), now_text.clone())
+    updated.claim_actor = .None
+    updated.claim_run_id = .None
+    updated.claim_expires_at = .None
+    update_card_full(mut db, updated.clone())?
+    let note = if req.choice.is_empty() { req.note.clone() } else if req.note.is_empty() { req.choice.clone() } else { "${req.choice}: ${req.note}" }
+    let _ = x(mut db,
+        "INSERT INTO comments(card_id, actor, kind, body_md, created_at) VALUES (?, ?, 'decision', ?, ?)",
+        [p_u64(id), p_text(stamp.actor_id.clone()), p_text(note), p_text(now_text.clone())])?
+    log_event(mut db, NewEvent {
+        board_id: orig.board_id
+        card_id: .Some(id)
+        external_key: orig.external_key.clone()
+        kind: "approved"
+        actor: stamp.actor_id.clone().clone()
+        run_id: stamp.run_id.clone().clone()
+        reason: req.note.clone()
+        idempotency_key: .None
+        from_col: .None
+        to_col: .None
+        to_kind: .None
+        before_version: .Some(orig.version)
+        after_version: .Some(updated.version)
+        before_json: .Some(std.json.encode(orig))
+        after_json: .Some(std.json.encode(updated.clone()))
+        created_at: now_text
+    })?
+    commit_immediate(mut db)?
+    updated
+}
+
+pub fn set_dep_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    card_id: u64,
+    blocked_by: u64,
+    remove: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Validation, todo.core.CycleDetected, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, card_id)?
+    let card = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${card_id} not found" }
+    }
+    let bf = find_card_row(mut db, blocked_by)?
+    let bcard = match bf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${blocked_by} not found" }
+    }
+    if bcard.board_id != card.board_id {
+        fail todo.core.Validation { message: "cross-board dependency not allowed", hint: "Both cards must be on the same board" }
+    }
+    if card_id == blocked_by {
+        fail todo.core.Validation { message: "a card cannot block itself", hint: "Use two different cards" }
+    }
+    let now_text = now_iso()
+    if remove {
+        let _ = x(mut db, "DELETE FROM card_deps WHERE card_id = ? AND blocked_by_id = ?", [p_u64(card_id), p_u64(blocked_by)])?
+        log_event(mut db, NewEvent {
+            board_id: card.board_id, card_id: .Some(card_id), external_key: card.external_key.clone(),
+            kind: "dep_removed", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "",
+            idempotency_key: .None, from_col: .None, to_col: .None, to_kind: .None,
+            before_version: .Some(card.version), after_version: .Some(card.version),
+            before_json: .Some(std.json.encode(card.clone())), after_json: .Some(std.json.encode(card)),
+            created_at: now_text
+        })?
+    } else {
+        let existing = q(mut db, "SELECT COUNT(*) FROM card_deps WHERE card_id = ? AND blocked_by_id = ?", [p_u64(card_id), p_u64(blocked_by)])?
+        let already = if existing.get(0) is .Some(r) { ival(r, 0) > 0 } else { false }
+        if !already {
+            let edge_rs = q(mut db, "SELECT d.card_id, d.blocked_by_id FROM card_deps d JOIN cards c ON c.id = d.card_id WHERE c.board_id = ?", [p_u64(card.board_id)])?
+            let edges: Vec<todo.core.DepEdge> = []
+            for i in 0..edge_rs.len() {
+                if edge_rs.get(i) is .Some(r) {
+                    edges.push(todo.core.DepEdge { card_id: ival(r, 0).to_u64(), blocked_by_id: ival(r, 1).to_u64() })
+                }
+            }
+            if todo.core.would_cycle(edges, card_id, blocked_by) {
+                fail todo.core.CycleDetected { message: "dependency would create a cycle", hint: "Remove the transitive blocker first" }
+            }
+            let _ = x(mut db, "INSERT INTO card_deps(card_id, blocked_by_id) VALUES (?, ?)", [p_u64(card_id), p_u64(blocked_by)])?
+            log_event(mut db, NewEvent {
+                board_id: card.board_id, card_id: .Some(card_id), external_key: card.external_key.clone(),
+                kind: "dep_added", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "",
+                idempotency_key: .None, from_col: .None, to_col: .None, to_kind: .None,
+                before_version: .Some(card.version), after_version: .Some(card.version),
+                before_json: .Some(std.json.encode(card.clone())), after_json: .Some(std.json.encode(card)),
+                created_at: now_text
+            })?
+        }
+    }
+    commit_immediate(mut db)?
+}
+
+pub fn delete_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    purge: bool,
+    reason: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.LeaseHeld, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let cf = find_card_row(mut db, id)?
+    let card = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now = now_unix()
+    if !stamp.is_human && card.claim_actor is .Some(holder) && holder != stamp.actor_id.clone() {
+        let exp = card.claim_expires_at ?? 0
+        if exp > now {
+            fail todo.core.LeaseHeld { card_id: id, holder: holder.clone(), expires_in_secs: exp - now }
+        }
+    }
+    let now_text = now_iso()
+    if purge {
+        let _ = x(mut db, "DELETE FROM cards WHERE id = ?", [p_u64(id)])?
+    } else {
+        let _ = x(mut db, "UPDATE cards SET deleted_at = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?",
+            [p_text(now_text.clone()), p_text(stamp.actor_id.clone().clone()), p_text(now_text.clone()), p_u64(id)])?
+    }
+    log_event(mut db, NewEvent {
+        board_id: card.board_id, card_id: .Some(id), external_key: card.external_key.clone(),
+        kind: if purge { "purged" } else { "soft_deleted" },
+        actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: reason.clone(),
+        idempotency_key: .None, from_col: .None, to_col: .None, to_kind: .None,
+        before_version: .Some(card.version), after_version: .None,
+        before_json: .Some(std.json.encode(card)), after_json: .None, created_at: now_text
+    })?
+    commit_immediate(mut db)?
+}
+
+pub fn add_comment_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    id: u64,
+    req: todo.core.CommentReq,
+) -> todo.core.Comment needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Validation, todo.core.StoreError } {
+    if req.body_md.trim().is_empty() {
+        fail todo.core.Validation { message: "comment body is empty", hint: "Pass --body or --body-file" }
+    }
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    if req.idempotency_key is .Some(k) {
+        let prev = idempotent_event(mut db, stamp.actor_id.clone(), .Some(k.clone()))?
+        if prev is .Some(ev) {
+            commit_immediate(mut db)?
+            if ev.reason.starts_with("comment:") {
+                let cid_opt: Option<u64> = try { Option.Some(std.num.parse_u64(ev.reason[8..ev.reason.len()])?) } catch { _ => Option.None }
+                if cid_opt is .Some(cid) {
+                    let rs = q(mut db, "SELECT id, card_id, actor, kind, body_md, created_at FROM comments WHERE id = ?", [p_u64(cid)])?
+                    if rs.get(0) is .Some(row) {
+                        return comment_from_row(row)
+                    }
+                }
+            }
+            fail todo.core.StoreError { message: "idempotent comment not found" }
+        }
+    }
+    let cf = find_card_row(mut db, id)?
+    let card = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${id} not found" }
+    }
+    let now_text = now_iso()
+    let _ = x(mut db, "INSERT INTO comments(card_id, actor, kind, body_md, created_at) VALUES (?, ?, ?, ?, ?)",
+        [p_u64(id), p_text(stamp.actor_id.clone()), p_text(todo.core.comment_kind_slug(req.kind)), p_text(req.body_md), p_text(now_text.clone())])?
+    let cid = db.last_insert_rowid().to_u64()
+    log_event(mut db, NewEvent {
+        board_id: card.board_id, card_id: .Some(id), external_key: card.external_key.clone(),
+        kind: "commented", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "comment:${cid}",
+        idempotency_key: req.idempotency_key.clone(), from_col: .None, to_col: .None, to_kind: .None,
+        before_version: .Some(card.version), after_version: .Some(card.version),
+        before_json: .Some(std.json.encode(card.clone())), after_json: .Some(std.json.encode(card)),
+        created_at: now_text
+    })?
+    let rs = q(mut db, "SELECT id, card_id, actor, kind, body_md, created_at FROM comments WHERE id = ?", [p_u64(cid)])?
+    let out = match rs.get(0) {
+        .Some(row) => comment_from_row(row)
+        .None => fail todo.core.StoreError { message: "comment vanished" }
+    }
+    commit_immediate(mut db)?
+    out
+}
+
+pub fn tidy_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    slug: str,
+    older_than_secs: u64,
+) -> todo.core.TidyReport needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let bf = find_board(mut db, slug)?
+    let board = match bf {
+        .Some(b) => b
+        .None => fail todo.core.NotFound { message: "board '${slug}' not found" }
+    }
+    let cols = board_columns(mut db, board.id)?
+    let parked_opt: Option<todo.core.Column> = .None
+    for c in cols {
+        if c.kind is .Parked { parked_opt = .Some(c.clone()); break }
+    }
+    let moved: u64 = 0
+    let ids: Vec<u64> = []
+    if parked_opt is .Some(parked) {
+        let now = now_unix()
+        let cutoff = format_utc(now - older_than_secs.to_i64())
+        let rs = q(mut db, "SELECT ${CARD_COLS} FROM cards c JOIN columns col ON col.id = c.column_id WHERE c.board_id = ? AND c.deleted_at IS NULL AND col.kind = 'active' AND c.updated_at < ? ORDER BY c.id",
+            [p_u64(board.id), p_text(cutoff)])?
+        let now_text = now_iso()
+        for i in 0..rs.len() {
+            if rs.get(i) is .Some(row) {
+                let orig = card_from_row(row)?
+                let updated = todo.core.apply_move(orig.clone(), parked.clone(), orig.rank, stamp.actor_id.clone(), now_text.clone())
+                update_card_full(mut db, updated.clone())?
+                let old_colf = find_column_by_id(mut db, orig.column_id)?
+                let old_slug = match old_colf { .Some(c) => c.slug, .None => "" }
+                log_event(mut db, NewEvent {
+                    board_id: board.id, card_id: .Some(orig.id), external_key: orig.external_key.clone(),
+                    kind: "tidied", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "tidy",
+                    idempotency_key: .None, from_col: .Some(old_slug), to_col: .Some(parked.slug.clone()),
+                    to_kind: .Some("parked"), before_version: .Some(orig.version), after_version: .Some(updated.version),
+                    before_json: .Some(std.json.encode(orig)), after_json: .Some(std.json.encode(updated)),
+                    created_at: now_text.clone()
+                })?
+                ids.push(orig.id)
+                moved += 1
+            }
+        }
+    }
+    commit_immediate(mut db)?
+    todo.core.TidyReport { moved, card_ids: ids }
+}
+
+pub fn decode_card_json(js: str) -> todo.core.Card needs { std.sys.Fs } fails { todo.core.StoreError } {
+    try {
+        std.json.decode<todo.core.Card>(js)?
+    } catch {
+        _ => fail todo.core.StoreError { message: "bad card snapshot JSON" }
+    }
+}
+
+pub fn undo_event_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    event_id: u64,
+) -> todo.core.UndoReport needs { std.sys.Fs, std.sys.Clock } fails { todo.core.NotFound, todo.core.Conflict, todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let rs = q(mut db, "SELECT id, board_id, card_id, external_key, kind, actor, run_id, reason, idempotency_key, from_col, to_col, to_kind, before_version, after_version, before_json, after_json, created_at FROM events WHERE id = ?", [p_u64(event_id)])?
+    let row = rs.get(0)
+    if row is .None { fail todo.core.NotFound { message: "event ${event_id} not found" } }
+    let ev_id = match row { .Some(r) => ival(r, 0).to_u64(), .None => 0 }
+    let ev_board = match row { .Some(r) => ival(r, 1).to_u64(), .None => 0 }
+    let ev_card_id: Option<u64> = match row { .Some(r) => opt_u64(r, 2), .None => Option.None }
+    let ev_external: Option<str> = match row { .Some(r) => opt_str(r, 3), .None => Option.None }
+    let ev_kind = match row { .Some(r) => sval(r, 4), .None => "" }
+    let ev_before: Option<str> = match row { .Some(r) => opt_str(r, 14), .None => Option.None }
+    let now_text = now_iso()
+    let cid = match ev_card_id { .Some(c) => c, .None => fail todo.core.NotFound { message: "event has no card" } }
+    let cf = find_card_row_any(mut db, cid)?
+    let orig = match cf {
+        .Some(c) => c
+        .None => fail todo.core.NotFound { message: "card ${cid} not found" }
+    }
+    if ev_before is .Some(js) {
+        let restore = decode_card_json(js)?
+        let updated = todo.core.apply_undo(orig.clone(), stamp.actor_id.clone(), now_text.clone(), restore)
+        update_card_full(mut db, updated.clone())?
+        log_event(mut db, NewEvent {
+            board_id: ev_board, card_id: .Some(cid), external_key: ev_external,
+            kind: "undone", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(),
+            reason: "undo event #${ev_id}", idempotency_key: .None,
+            from_col: .None, to_col: .None, to_kind: .None,
+            before_version: .Some(orig.version), after_version: .Some(updated.version),
+            before_json: .Some(std.json.encode(orig)), after_json: .Some(std.json.encode(updated.clone())),
+            created_at: now_text
+        })?
+        commit_immediate(mut db)?
+        return todo.core.UndoReport { event_id: ev_id, card_id: cid, restored_version: updated.version }
+    }
+    // Created event with no before snapshot: undo means soft-delete.
+    let _ = ev_kind
+    let _ = x(mut db, "UPDATE cards SET deleted_at = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?",
+        [p_text(now_text.clone()), p_text(stamp.actor_id.clone().clone()), p_text(now_text.clone()), p_u64(cid)])?
+    log_event(mut db, NewEvent {
+        board_id: ev_board, card_id: .Some(cid), external_key: ev_external,
+        kind: "undone", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(),
+        reason: "undo event #${ev_id}", idempotency_key: .None,
+        from_col: .None, to_col: .None, to_kind: .None,
+        before_version: .Some(orig.version), after_version: .Some(orig.version + 1),
+        before_json: .Some(std.json.encode(orig.clone())), after_json: .Some(std.json.encode(orig)),
+        created_at: now_text
+    })?
+    commit_immediate(mut db)?
+    todo.core.UndoReport { event_id: ev_id, card_id: cid, restored_version: orig.version + 1 }
+}
+
+pub fn rollback_actor_db(
+    mut db: bsqlite.Database,
+    stamp: todo.core.AuthStamp,
+    target_actor: str,
+    since_iso: str,
+    dry_run: bool,
+) -> todo.core.RollbackReport needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    begin_immediate(mut db)?
+    errdefer rollback_quiet(mut db)
+    let rs = q(mut db, "SELECT id, card_id, kind, before_json FROM events WHERE actor = ? AND created_at >= ? AND card_id IS NOT NULL AND kind IN ('created','patched','moved','claimed','renewed','released','handoff','approved','commented','dep_added','dep_removed','soft_deleted','tidied') ORDER BY id DESC",
+        [p_text(target_actor), p_text(since_iso)])?
+    let ids: Vec<u64> = []
+    let first_before: Vec<Option<str>> = []
+    let first_kind: Vec<str> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let cid = opt_u64(row, 1) ?? 0
+            if !ids.contains(cid) {
+                ids.push(cid)
+                first_before.push(opt_str(row, 3))
+                first_kind.push(sval(row, 2))
+            } else {
+                let idx = index_of_u64(ids, cid)
+                first_before[idx] = opt_str(row, 3)
+                first_kind[idx] = sval(row, 2)
+            }
+        }
+    }
+    let now_text = now_iso()
+    if !dry_run {
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            let cf = find_card_row_any(mut db, cid)?
+            let orig_opt = cf
+            if first_kind[i] == "created" || first_before[i] is .None {
+                // Soft-delete cards created in the window, if still present.
+                if orig_opt is .Some(orig) {
+                    let _ = x(mut db, "UPDATE cards SET deleted_at = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE id = ?",
+                        [p_text(now_text.clone()), p_text(stamp.actor_id.clone().clone()), p_text(now_text.clone()), p_u64(cid)])?
+                    log_event(mut db, NewEvent {
+                        board_id: orig.board_id, card_id: .Some(cid), external_key: orig.external_key.clone(),
+                        kind: "undone", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "rollback actor ${target_actor}",
+                        idempotency_key: .None, from_col: .None, to_col: .None, to_kind: .None,
+                        before_version: .Some(orig.version), after_version: .Some(orig.version + 1),
+                        before_json: .Some(std.json.encode(orig.clone())), after_json: .Some(std.json.encode(orig)),
+                        created_at: now_text.clone()
+                    })?
+                }
+            } else if orig_opt is .Some(orig) && first_before[i] is .Some(js) {
+                let restore = decode_card_json(js)?
+                let updated = todo.core.apply_undo(orig.clone(), stamp.actor_id.clone(), now_text.clone(), restore)
+                update_card_full(mut db, updated.clone())?
+                log_event(mut db, NewEvent {
+                    board_id: orig.board_id, card_id: .Some(cid), external_key: orig.external_key.clone(),
+                    kind: "undone", actor: stamp.actor_id.clone(), run_id: stamp.run_id.clone(), reason: "rollback actor ${target_actor}",
+                    idempotency_key: .None, from_col: .None, to_col: .None, to_kind: .None,
+                    before_version: .Some(orig.version), after_version: .Some(updated.version),
+                    before_json: .Some(std.json.encode(orig)), after_json: .Some(std.json.encode(updated)),
+                    created_at: now_text.clone()
+                })?
+            }
+        }
+    }
+    commit_immediate(mut db)?
+    todo.core.RollbackReport { dry_run, affected: ids.len(), card_ids: ids }
+}
+
+fn index_of_u64(xs: Vec<u64>, v: u64) -> u64 {
+    for i in 0..xs.len() {
+        if xs[i] == v { return i }
+    }
+    0
+}
+

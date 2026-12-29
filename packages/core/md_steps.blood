@@ -1,0 +1,252 @@
+namespace todo.core
+
+/// Parse GitHub-style checkbox lines outside fenced code blocks into steps.
+pub fn parse_steps(body: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let lines = body.lines()
+    let in_fence = false
+    let n: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence { continue }
+        let done = checkbox_state(t)
+        match done {
+            .Some((is_done, text)) => {
+                n += 1
+                steps.push(Step {
+                    id: "s$n"
+                    text: text.trim().clone()
+                    done: is_done
+                })
+            }
+            .None => {}
+        }
+    }
+    steps
+}
+
+pub fn checkbox_state(line: str) -> Option<(bool, str)> {
+    let t = line.trim()
+    if t.len() < 5 { return .None }
+    let b0 = t.byte(0)
+    let b1 = t.byte(1)
+    let dash_ok = (b0 == '-' || b0 == '*' || b0 == '+') && b1 == ' '
+    if !dash_ok { return .None }
+    let i: u64 = 2
+    while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    if i + 3 > t.len() { return .None }
+    if t.byte(i) != '[' || t.byte(i + 2) != ']' { return .None }
+    let mark = t.byte(i + 1)
+    let is_done = if mark == 'x' || mark == 'X' { true } else if mark == ' ' { false } else { return .None }
+    let start = i + 3
+    let text: str = t[start..t.len()].trim().clone()
+    .Some((is_done, text))
+}
+
+/// Append `- [ ] text` lines at the end of body_md without touching prose.
+pub fn append_steps(body: str, texts: Vec<str>) -> str {
+    if texts.is_empty() { return body.clone() }
+    let out: str = body.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    for raw in texts {
+        let clean = single_line(raw)
+        if clean.trim().is_empty() { continue }
+        out.push("- [ ] ")
+        out.push(clean)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn single_line(s: str) -> str {
+    let out: str = ""
+    for line in s.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Extract fenced code block #index; inner bytes exactly, with final newline trimmed.
+pub fn extract_code_block(body: str, index: u64) -> Option<str> {
+    let lines = body.lines()
+    let in_fence = false
+    let block_idx: u64 = 0
+    let acc: str = ""
+    let found = false
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            if !in_fence {
+                if found { break }
+                in_fence = true
+                if block_idx == index {
+                    found = true
+                    acc = ""
+                }
+                continue
+            } else {
+                in_fence = false
+                if found {
+                    block_idx += 1
+                    break
+                }
+                block_idx += 1
+                continue
+            }
+        }
+        if in_fence && found {
+            acc.push(line.clone())
+            acc.push("\n")
+        }
+    }
+    if !found { return .None }
+    if acc.ends_with("\n") {
+        let cut = acc.len() - 1
+        return .Some(acc[0..cut].clone())
+    }
+    .Some(acc)
+}
+
+fn fence_info_is_text(t: str) -> bool {
+    if !t.starts_with("```") { return false }
+    let rest = t[3..].trim()
+    rest == "text" || rest == "txt"
+}
+
+/// Find the fenced text block that follows a heading containing the phrase.
+pub fn extract_named_text_block(body: str, phrase: str) -> Option<str> {
+    let lines = body.lines()
+    let armed = false
+    let in_fence = false
+    let acc: str = ""
+    let found = false
+    for line in lines {
+        let t = line.trim()
+        if !in_fence && t.starts_with("```") {
+            if armed && fence_info_is_text(t) {
+                in_fence = true
+                found = true
+                acc = ""
+                continue
+            }
+        } else if in_fence && t.starts_with("```") {
+            break
+        } else if in_fence {
+            acc.push(line.clone())
+            acc.push("\n")
+            continue
+        }
+        if t.starts_with("#") && t.contains(phrase) {
+            armed = true
+        } else if t.starts_with("#") && armed && !t.contains(phrase) {
+            armed = false
+        }
+    }
+    if !found { return .None }
+    if acc.ends_with("\n") {
+        let cut = acc.len() - 1
+        return .Some(acc[0..cut].clone())
+    }
+    .Some(acc)
+}
+
+fn skip_until_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Count URL starts (http://, https://, or bare .com/) case-insensitively.
+pub fn count_urls(text: str) -> u64 {
+    let low = lower_ascii_text(text)
+    let n = low.len()
+    let from: u64 = 0
+    let count: u64 = 0
+    while from < n {
+        let h1 = try { low.find_from("http://", from)? } catch { std.NotFound { .. } => std.u64.MAX }
+        let h2 = try { low.find_from("https://", from)? } catch { std.NotFound { .. } => std.u64.MAX }
+        let h3 = try { low.find_from(".com/", from)? } catch { std.NotFound { .. } => std.u64.MAX }
+        let at = std.num.min(std.num.min(h1, h2), h3)
+        if at == std.u64.MAX { break }
+        count += 1
+        from = skip_until_space(low, at + 4)
+        if from <= at { from = at + 4 }
+    }
+    count
+}
+
+pub fn count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    for ch in text.chars() {
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            in_word = false
+        } else if !in_word {
+            count += 1
+            in_word = true
+        }
+    }
+    count
+}
+
+pub fn count_char(text: str, cp: u32) -> u64 {
+    let c: u64 = 0
+    for ch in text.chars() {
+        if ch == cp { c += 1 }
+    }
+    c
+}
+
+pub fn contains_word(haystack: str, needle: str) -> bool {
+    let from: u64 = 0
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 { return false }
+    while from <= n {
+        let hit = try {
+            haystack.find_from(needle, from)?
+        } catch {
+            std.NotFound { .. } => return false
+        }
+        let left_ok = hit == 0 || !is_word_char(haystack.byte(hit - 1))
+        let right_ok = hit + m >= n || !is_word_char(haystack.byte(hit + m))
+        if left_ok && right_ok { return true }
+        from = hit + 1
+    }
+    false
+}
+
+fn is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+pub fn lower_ascii_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}

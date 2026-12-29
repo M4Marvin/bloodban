@@ -1,0 +1,267 @@
+namespace todo.core
+
+/// Strict partial patch: increments version by 1; omitted fields stay untouched.
+pub fn expected_version_matches(orig_version: u64, expect: Option<u64>) -> bool {
+    match expect {
+        .Some(v) => v == orig_version
+        .None => true
+    }
+}
+
+pub fn apply_patch(orig: Card, p: CardPatch, actor: str, now_iso: str) -> Card
+    requires expected_version_matches(orig.version, p.expect_version)
+    ensures { out =>
+        out.id == orig.id
+        && out.board_id == orig.board_id
+        && out.column_id == orig.column_id
+        && out.version == orig.version + 1
+        && (p.body_md is .Some(_) || out.body_md == orig.body_md)
+        && (p.title is .Some(_) || out.title == orig.title)
+        && (p.starred is .Some(_) || out.starred == orig.starred)
+        && out.updated_by == actor
+    }
+{
+    let next_due: Option<str> = match p.due_at {
+        .Keep => orig.due_at.clone()
+        .Clear => Option.None
+        .Set { value } => Option.Some(value.clone())
+    }
+    let next_title = match p.title {
+        .Some(t) => t.clone()
+        .None => orig.title.clone()
+    }
+    let next_body = match p.body_md {
+        .Some(b) => b.clone()
+        .None => orig.body_md.clone()
+    }
+    let next_steps = match p.steps {
+        .Some(v) => v.clone()
+        .None => orig.steps.clone()
+    }
+    let next_tags = match p.tags {
+        .Some(v) => v.clone()
+        .None => orig.tags.clone()
+    }
+    let next_meta = match p.meta_json {
+        .Some(v) => v.clone()
+        .None => orig.meta_json.clone()
+    }
+    let next_starred = match p.starred {
+        .Some(v) => v
+        .None => orig.starred
+    }
+    let next_rank = match p.rank {
+        .Some(v) => v
+        .None => orig.rank
+    }
+    let next_assignee = match p.assignee_kind {
+        .Some(v) => v
+        .None => orig.assignee_kind
+    }
+    Card {
+        title: next_title
+        body_md: next_body
+        steps: next_steps
+        tags: next_tags
+        meta_json: next_meta
+        starred: next_starred
+        due_at: next_due
+        rank: next_rank
+        assignee_kind: next_assignee
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+/// Atomic column move: closed_at is Some iff destination kind is Done.
+pub fn apply_move(orig: Card, dest_col: Column, rank: f64, actor: str, now_iso: str) -> Card
+    requires dest_col.board_id == orig.board_id
+    ensures { out =>
+        out.column_id == dest_col.id
+        && out.version == orig.version + 1
+        && ((dest_col.kind is .Done) == out.closed_at.is_some())
+        && out.body_md == orig.body_md
+    }
+{
+    let next_closed: Option<str> = if dest_col.kind is .Done { Option.Some(now_iso.clone()) } else { Option.None }
+    Card {
+        column_id: dest_col.id
+        rank
+        closed_at: next_closed
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+pub fn lease_available(claim_actor: Option<str>, claim_expires_at: Option<i64>, now_unix: i64) -> bool {
+    match claim_actor {
+        .None => true
+        .Some(_) => match claim_expires_at {
+            .Some(exp) => exp <= now_unix
+            .None => true
+        }
+    }
+}
+
+/// Atomic lease acquisition on an unclaimed or expired card.
+pub fn apply_claim(
+    orig: Card,
+    actor: str,
+    run_id: Option<str>,
+    now_unix: i64,
+    ttl: u64,
+    now_iso: str,
+) -> Card
+    requires lease_available(orig.claim_actor, orig.claim_expires_at, now_unix)
+    requires ttl >= 30 && ttl <= 3600
+    ensures { out =>
+        out.claim_actor.is_some()
+        && out.version == orig.version + 1
+        && out.body_md == orig.body_md
+    }
+{
+    Card {
+        claim_actor: Option.Some(actor.clone())
+        claim_run_id: run_id.clone()
+        claim_expires_at: Option.Some(now_unix + ttl.to_i64())
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+pub fn apply_renew_claim(orig: Card, now_unix: i64, ttl: u64) -> Card {
+    Card {
+        claim_expires_at: Option.Some(now_unix + ttl.to_i64())
+        ..orig.clone()
+    }
+}
+
+pub fn apply_release(orig: Card, actor: str, now_iso: str) -> Card {
+    Card {
+        claim_actor: Option.None
+        claim_run_id: Option.None
+        claim_expires_at: Option.None
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+/// Agent handoff to human: needs_human set, lease cleared, prompt stored.
+pub fn apply_handoff(
+    orig: Card,
+    dest_col: Option<Column>,
+    prompt: HandoffPrompt,
+    actor: str,
+    now_iso: str,
+) -> Card
+    ensures { out =>
+        out.needs_human
+        && out.claim_actor.is_none()
+        && out.version == orig.version + 1
+        && out.body_md == orig.body_md
+    }
+{
+    let next_col = match dest_col {
+        .Some(c) => c.id
+        .None => orig.column_id
+    }
+    let next_closed: Option<str> = match dest_col {
+        .Some(c) => if c.kind is .Done { Option.Some(now_iso.clone()) } else { Option.None }
+        .None => orig.closed_at.clone()
+    }
+    Card {
+        column_id: next_col
+        needs_human: true
+        human_prompt: Option.Some(prompt.clone())
+        claim_actor: Option.None
+        claim_run_id: Option.None
+        claim_expires_at: Option.None
+        closed_at: next_closed
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+/// Human approval clears the handoff and optionally moves the card.
+pub fn apply_approve(
+    orig: Card,
+    dest_col: Option<Column>,
+    actor: str,
+    now_iso: str,
+) -> Card
+    ensures { out =>
+        !out.needs_human
+        && out.human_prompt.is_none()
+        && out.version == orig.version + 1
+        && out.body_md == orig.body_md
+    }
+{
+    let next_col = match dest_col {
+        .Some(c) => c.id
+        .None => orig.column_id
+    }
+    let next_closed: Option<str> = match dest_col {
+        .Some(c) => if c.kind is .Done { Option.Some(now_iso.clone()) } else { Option.None }
+        .None => orig.closed_at.clone()
+    }
+    Card {
+        column_id: next_col
+        needs_human: false
+        human_prompt: Option.None
+        closed_at: next_closed
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+pub fn apply_undo(orig: Card, actor: str, now_iso: str, restore: Card) -> Card {
+    let r = restore.clone()
+    Card {
+        column_id: r.column_id
+        external_key: r.external_key.clone()
+        title: r.title.clone()
+        body_md: r.body_md.clone()
+        steps: r.steps.clone()
+        tags: r.tags.clone()
+        meta_json: r.meta_json.clone()
+        starred: r.starred
+        due_at: r.due_at.clone()
+        rank: r.rank
+        assignee_kind: r.assignee_kind
+        needs_human: r.needs_human
+        human_prompt: r.human_prompt.clone()
+        claim_actor: r.claim_actor.clone()
+        claim_run_id: r.claim_run_id.clone()
+        claim_expires_at: r.claim_expires_at
+        closed_at: r.closed_at.clone()
+        deleted_at: Option.None
+        version: orig.version + 1
+        updated_by: actor.clone()
+        updated_at: now_iso.clone()
+        ..orig.clone()
+    }
+}
+
+pub fn is_lease_active(c: Card, now_unix: i64) -> bool {
+    if c.claim_actor is .None { return false }
+    match c.claim_expires_at {
+        .Some(exp) => exp > now_unix
+        .None => false
+    }
+}
+
+pub fn lease_holder(c: Card) -> Option<str> {
+    c.claim_actor.clone()
+}

@@ -1,0 +1,29 @@
+namespace todo.transport
+
+pub fn rpc_ok(req_id: u64, payload_json: str) -> todo.core.RpcResp {
+    todo.core.RpcResp { proto_ver: 1, req_id, ok: true, payload_json: payload_json.clone(), error: .None }
+}
+
+pub fn rpc_err(req_id: u64, code: todo.core.ErrorCode, message: str, hint: str) -> todo.core.RpcResp {
+    let retry = code is .BurstExceeded || code is .NetworkError
+    todo.core.RpcResp {
+        proto_ver: 1
+        req_id
+        ok: false
+        payload_json: ""
+        error: .Some(todo.core.ErrorEnvelope { code, message: message.clone(), retryable: retry, hint: hint.clone(), details_json: "{}" })
+    }
+}
+
+pub fn http_status_for(code: todo.core.ErrorCode) -> u16 {
+    match code {
+        .AuthFailed => 401
+        .PolicyDenied => 403
+        .NotFound => 404
+        .Validation | .GateRejected | .CycleDetected => 422
+        .BurstExceeded => 429
+        .Conflict | .LeaseHeld => 409
+        .NetworkError => 502
+        .Internal => 500
+    }
+}

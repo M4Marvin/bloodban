@@ -1,0 +1,436 @@
+/// Modals: Command Palette, Keyboard Shortcuts, New Card, New Board, Rollback Agent.
+namespace todo.web
+
+pub fn draw_modal(s: State, m: Modal, mut v: web.View<Msg>) {
+    match m {
+        .CmdK => {
+            draw_cmdk(s, mut v)
+        }
+        .NewCard(f) => {
+            v.div { v =>
+                v.class("modal-backdrop")
+                v.on_click(.CloseModal)
+            }
+            v.div { v =>
+                v.class("modal")
+                v.role("dialog")
+                v.attr("aria-modal", "true")
+                draw_modal_close(mut v)
+                draw_new_card(s, f, mut v)
+            }
+        }
+        .NewBoard(f) => {
+            v.div { v =>
+                v.class("modal-backdrop")
+                v.on_click(.CloseModal)
+            }
+            v.div { v =>
+                v.class("modal")
+                v.role("dialog")
+                v.attr("aria-modal", "true")
+                draw_modal_close(mut v)
+                draw_new_board(f, mut v)
+            }
+        }
+        .Rollback(f) => {
+            v.div { v =>
+                v.class("modal-backdrop")
+                v.on_click(.CloseModal)
+            }
+            v.div { v =>
+                v.class("modal")
+                v.role("dialog")
+                v.attr("aria-modal", "true")
+                draw_modal_close(mut v)
+                draw_rollback(f, mut v)
+            }
+        }
+        .Shortcuts => {
+            v.div { v =>
+                v.class("modal-backdrop")
+                v.on_click(.CloseModal)
+            }
+            v.div { v =>
+                v.class("modal modal--shortcuts")
+                v.role("dialog")
+                v.attr("aria-modal", "true")
+                draw_modal_close(mut v)
+                draw_shortcuts(mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_modal_close(mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class("modal__close")
+        v.type_attr("button")
+        v.aria_label("Close modal")
+        v.on_click(.CloseModal)
+        ds_icon_x(16, mut v)
+    }
+}
+
+priv fn active_columns(s: State) -> Vec<Column> {
+    let out: Vec<Column> = []
+    match s.snapshot {
+        .Some(snap) => {
+            if snap.board.slug == s.active_board_slug {
+                for i in 0..snap.columns.len() { out.push(snap.columns[i].clone()) }
+            }
+        }
+        .None => ()
+    }
+    if out.len() == 0u64 {
+        for i in 0..s.boards.len() {
+            if s.boards[i].board.slug == s.active_board_slug {
+                for j in 0..s.boards[i].columns.len() {
+                    out.push(s.boards[i].columns[j].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn draw_new_card(s: State, f: NewCardForm, mut v: web.View<Msg>) {
+    v.h2 { v => v.class("modal__title"); v.text("New Card") }
+    v.form { v =>
+        v.on_submit(.NewCardSubmit)
+        v.label { v =>
+            v.class("field")
+            v.text("Title")
+            v.input { v =>
+                v.class("input")
+                v.name_attr("title")
+                v.type_attr("text")
+                v.prop_str("value", f.title)
+                v.on_input(.NewCardTitleInput)
+            }
+        }
+        v.div { v =>
+            v.class("field-row")
+            v.label { v =>
+                v.class("field")
+                v.text("Column")
+                v.select { v =>
+                    v.class("select")
+                    v.name_attr("column")
+                    v.on_change(.NewCardColumnPick)
+                    v.option { v =>
+                        v.value_prop("")
+                        v.bool_attr("selected", f.column.is_empty())
+                        v.text("(default column)")
+                    }
+                    let cols = active_columns(s)
+                    for i in 0..cols.len() {
+                        let col = cols[i]
+                        v.option { v =>
+                            v.value_prop(col.slug.clone())
+                            v.bool_attr("selected", f.column == col.slug)
+                            v.text(col.title.clone())
+                        }
+                    }
+                }
+            }
+            v.label { v =>
+                v.class("field")
+                v.text("External key")
+                v.input { v =>
+                    v.class("input")
+                    v.name_attr("external_key")
+                    v.type_attr("text")
+                    v.placeholder("e.g. D-007")
+                    v.prop_str("value", f.external_key)
+                    v.on_input(.NewCardExternalKeyInput)
+                }
+            }
+        }
+        v.div { v =>
+            v.class("field-row")
+            v.label { v =>
+                v.class("field")
+                v.text("Due date")
+                v.input { v =>
+                    v.class("input")
+                    v.name_attr("due")
+                    v.type_attr("text")
+                    v.placeholder("YYYY-MM-DD")
+                    v.prop_str("value", f.due_at)
+                    v.on_input(.NewCardDueInput)
+                }
+            }
+            v.div { v =>
+                v.class("pillrow")
+                v.span { v => v.class("muted"); v.text("Quick due") }
+                ds_btn(.Secondary, .Sm, "Today", .None, .NewCardDuePreset(0i32), mut v)
+                ds_btn(.Secondary, .Sm, "Tomorrow", .None, .NewCardDuePreset(1i32), mut v)
+                ds_btn(.Secondary, .Sm, "+4d", .None, .NewCardDuePreset(4i32), mut v)
+                ds_btn(.Ghost, .Sm, "Clear", .None, .NewCardDuePreset(-1i32), mut v)
+            }
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Assignee")
+            v.select { v =>
+                v.class("select")
+                v.name_attr("assignee_kind")
+                v.on_change(.NewCardAssigneePick)
+                v.option { v =>
+                    v.value_prop("Any")
+                    v.bool_attr("selected", f.assignee_kind == .Any)
+                    v.text("Any")
+                }
+                v.option { v =>
+                    v.value_prop("Human")
+                    v.bool_attr("selected", f.assignee_kind == .Human)
+                    v.text("Human")
+                }
+                v.option { v =>
+                    v.value_prop("Agent")
+                    v.bool_attr("selected", f.assignee_kind == .Agent)
+                    v.text("Agent")
+                }
+            }
+        }
+        v.label { v =>
+            v.class("checkline")
+            v.input { v =>
+                v.type_attr("checkbox")
+                v.checked_prop(f.starred)
+                v.on_change(.NewCardStarredToggle)
+            }
+            v.text("Starred")
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Body (Markdown)")
+            v.textarea { v =>
+                v.class("textarea")
+                v.name_attr("body_md")
+                v.prop_str("value", f.body_md)
+                v.on_input(.NewCardBodyInput)
+            }
+        }
+        v.div { v =>
+            v.class("modal__actions")
+            ds_btn(.Ghost, .Md, "Cancel", .None, .CloseModal, mut v)
+            ds_submit_btn(.Primary, .Md, "Save card", .None, mut v)
+        }
+    }
+}
+
+priv fn draw_new_board(f: NewBoardForm, mut v: web.View<Msg>) {
+    v.h2 { v => v.class("modal__title"); v.text("New Board") }
+    v.form { v =>
+        v.on_submit(.NewBoardSubmit)
+        v.label { v =>
+            v.class("field")
+            v.text("Title")
+            v.input { v =>
+                v.class("input")
+                v.name_attr("title")
+                v.type_attr("text")
+                v.prop_str("value", f.title)
+                v.on_input(.NewBoardTitleInput)
+            }
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Slug")
+            v.input { v =>
+                v.class("input")
+                v.name_attr("slug")
+                v.type_attr("text")
+                v.placeholder("lowercase-slug")
+                v.prop_str("value", f.slug)
+                v.on_input(.NewBoardSlugInput)
+            }
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Policy")
+            v.select { v =>
+                v.class("select")
+                v.name_attr("policy")
+                v.on_change(.NewBoardPolicyPick)
+                v.option { v =>
+                    v.value_prop("Default")
+                    v.bool_attr("selected", f.policy == .Default)
+                    v.text("Default")
+                }
+                v.option { v =>
+                    v.value_prop("Outreach")
+                    v.bool_attr("selected", f.policy == .Outreach)
+                    v.text("Outreach")
+                }
+            }
+        }
+        v.p { v =>
+            v.class("muted")
+            v.text("Default boards get Backlog/Doing/Needs Human/Not Now/Done. Outreach boards get Today/Follow-Up/Replied/Not Now/Done.")
+        }
+        v.div { v =>
+            v.class("modal__actions")
+            ds_btn(.Ghost, .Md, "Cancel", .None, .CloseModal, mut v)
+            ds_submit_btn(.Primary, .Md, "Save board", .None, mut v)
+        }
+    }
+}
+
+priv fn draw_rollback(f: RollbackForm, mut v: web.View<Msg>) {
+    v.h2 { v => v.class("modal__title"); v.text("Rollback Agent") }
+    v.form { v =>
+        v.on_submit(.RollbackSubmit)
+        v.label { v =>
+            v.class("field")
+            v.text("Actor")
+            v.input { v =>
+                v.class("input")
+                v.name_attr("actor")
+                v.type_attr("text")
+                v.placeholder("agent:opencode")
+                v.prop_str("value", f.actor)
+                v.on_input(.RollbackActorInput)
+            }
+        }
+        v.label { v =>
+            v.class("field")
+            v.text("Since (ISO time)")
+            v.input { v =>
+                v.class("input")
+                v.name_attr("since")
+                v.type_attr("text")
+                v.placeholder("2026-12-29T00:00:00Z")
+                v.prop_str("value", f.since)
+                v.on_input(.RollbackSinceInput)
+            }
+        }
+        v.label { v =>
+            v.class("checkline")
+            v.input { v =>
+                v.type_attr("checkbox")
+                v.checked_prop(f.dry_run)
+                v.on_change(.RollbackDryRun)
+            }
+            v.text("Dry run (preview only)")
+        }
+        v.div { v =>
+            v.class("modal__actions")
+            let variant: BtnVariant = if f.dry_run { .Primary } else { .Danger }
+            let label = if f.dry_run { "Preview rollback" } else { "Rollback" }
+            ds_btn(.Ghost, .Md, "Cancel", .None, .CloseModal, mut v)
+            ds_submit_btn(variant, .Md, label, .None, mut v)
+        }
+    }
+}
+
+priv fn draw_cmdk(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("cmdk-backdrop")
+        v.on_click(.CloseModal)
+    }
+    v.div { v =>
+        v.class("cmdk")
+        v.role("dialog")
+        v.attr("aria-modal", "true")
+        v.aria_label("Command palette")
+        v.div { v =>
+            v.class("cmdk__inputrow")
+            ds_icon_search(16, mut v)
+            v.input { v =>
+                v.class("cmdk__input")
+                v.attr("id", "cmdk-input")
+                v.type_attr("text")
+                v.name_attr("cmdk")
+                v.placeholder("Search cards…")
+                v.aria_label("Command palette")
+                v.prop_str("value", s.cmdk_query)
+                v.on_input(.CmdKInput)
+            }
+        }
+        let results = cmdk_results(s)
+        v.div { v =>
+            v.class("cmdk__list")
+            if results.len() == 0u64 {
+                v.div { v => v.class("cmdk__empty"); v.text("No matching commands.") }
+            }
+            for i in 0..results.len() {
+                let item = results[i]
+                let active = i.to_u32() == s.cmdk_sel
+                v.button { v =>
+                    v.class(if active { "cmdk__item is-active" } else { "cmdk__item" })
+                    v.type_attr("button")
+                    v.attr("aria-selected", if active { "true" } else { "false" })
+                    v.on_click(.CmdKRun(i.to_u32()))
+                    v.span { v => v.class("cmdk__item-label"); v.text(item.label.clone()) }
+                    if !item.hint.is_empty() {
+                        v.span { v =>
+                            v.class("cmdk__hint")
+                            ds_kbd(item.hint.clone(), mut v)
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("cmdk__footer")
+            v.span { v => v.class("cmdk__footer-hint"); v.text("↑ ↓ navigate") }
+            v.span { v => v.class("cmdk__footer-hint"); v.text("↵ open") }
+            v.span { v => v.class("cmdk__footer-hint"); v.text("esc close") }
+        }
+    }
+}
+
+priv fn shortcuts_row(label: str, keys: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("shortcuts__row")
+        v.span { v => v.class("shortcuts__label"); v.text(label) }
+        v.span { v => v.class("shortcuts__keys"); ds_kbd(keys, mut v) }
+    }
+}
+
+priv fn draw_shortcuts(mut v: web.View<Msg>) {
+    v.h2 { v => v.class("modal__title"); v.text("Keyboard Shortcuts") }
+    v.div { v =>
+        v.class("shortcuts")
+        v.div { v =>
+            v.class("shortcuts__grid")
+            v.div { v =>
+                v.class("stack")
+                v.h3 { v => v.class("section-title"); v.text("Global") }
+                shortcuts_row("Go to Inbox", "I", mut v)
+                shortcuts_row("New card", "C", mut v)
+                shortcuts_row("Search", "/", mut v)
+                shortcuts_row("Refresh", "R", mut v)
+                shortcuts_row("Toggle theme", "T", mut v)
+                shortcuts_row("Command palette", "⌘K", mut v)
+                shortcuts_row("Keyboard shortcuts", "?", mut v)
+            }
+            v.div { v =>
+                v.class("stack")
+                v.h3 { v => v.class("section-title"); v.text("Board") }
+                shortcuts_row("Jump to board", "1–9", mut v)
+                shortcuts_row("Board view", "B", mut v)
+                shortcuts_row("List view", "L", mut v)
+                shortcuts_row("New card", "C", mut v)
+                shortcuts_row("Refresh board", "R", mut v)
+            }
+            v.div { v =>
+                v.class("stack")
+                v.h3 { v => v.class("section-title"); v.text("Card Dialog") }
+                shortcuts_row("Edit card", "E", mut v)
+                shortcuts_row("Done", "D", mut v)
+                shortcuts_row("Not Now", "N", mut v)
+                shortcuts_row("Replied", "R", mut v)
+                shortcuts_row("Star", "G", mut v)
+                shortcuts_row("Save edit", "Ctrl/⌘+Enter", mut v)
+                shortcuts_row("Close", "Esc", mut v)
+            }
+        }
+        v.div { v =>
+            v.class("modal__actions modal__actions--end")
+            ds_btn(.Ghost, .Md, "Close", .None, .CloseModal, mut v)
+        }
+    }
+}

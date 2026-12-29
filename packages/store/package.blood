@@ -1,0 +1,9 @@
+Package {
+    name: "todo.store"
+    deps: [
+        Dep { name: "todo.core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    caps: [.Clock, .Fs, .Stdio, .Env, .Net]
+}

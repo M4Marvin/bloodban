@@ -1,0 +1,226 @@
+/// HTTP client: pure `FetchReq` builders for every `todo serve` UI endpoint, plus reply parsing.
+namespace todo.web
+
+/// Identifies which request an effect reply belongs to (stored in `web.EffectTable`).
+@derive(Copy, Eq, Show)
+pub enum ReqTag {
+    AuthMe
+    AuthLogin
+    AuthLogout
+    Inbox
+    InboxCard(u64)
+    InboxEvents(u64)
+    Boards
+    BoardCards
+    BoardEvents
+    Card(u64)
+    CardPatch(u64)
+    CardDelete(u64)
+    CardMove(u64)
+    CardApprove(u64)
+    CardRelease(u64)
+    CardComment(u64)
+    CardUpsert
+    EnsureBoard
+    Tidy
+    Undo(u64)
+    Rollback
+    CopyCard(u64)
+    Clock
+    Toast(u64)
+    Storage
+    Keydown
+    CardDep(u64)
+    AutoRefresh
+    ClockTick
+    PendingDelete(u64)
+    ThemeStorage
+    ThemeMedia
+    Location
+    PopState
+    Visibility
+}
+
+/// A parsed blood-web fetch reply: HTTP status plus raw body.
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u32
+    pub body: str
+}
+
+/// Splits the blood-web `status\nbody` framing on the first newline.
+pub fn parse_reply(raw: str) -> HttpReply {
+    let at = raw.find("\n") ?? raw.len()
+    let head = raw[0u64..at].clone()
+    let status = (std.num.parse_u64(head.trim()) ?? 0u64).to_u32()
+    let body = if at < raw.len() { raw[(at + 1u64)..raw.len()].clone() } else { "" }
+    HttpReply { status, body }
+}
+
+pub fn reply_of(r: web.FetchReply) -> HttpReply {
+    HttpReply { status: r.status, body: r.body.clone() }
+}
+
+pub fn ok(r: HttpReply) -> bool {
+    r.status >= 200u32 && r.status < 300u32
+}
+
+pub fn is_conflict(r: HttpReply) -> bool {
+    r.status == 409u32
+}
+
+pub fn is_unauthorized(r: HttpReply) -> bool {
+    r.status == 401u32
+}
+
+/// Decodes an `ErrorEnvelope` body, or `.None` when the body is not one.
+pub fn decode_error(body: str) -> Option<ErrorEnvelope> {
+    if body.trim().is_empty() { return .None }
+    try {
+        .Some(std.json.decode<ErrorEnvelope>(body)?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Best human-readable message for a failed reply.
+pub fn error_message(r: HttpReply) -> str {
+    match decode_error(r.body) {
+        .Some(env) => {
+            if !env.message.is_empty() { env.message.clone() }
+            else if !env.hint.is_empty() { env.hint.clone() }
+            else { "HTTP ${r.status}" }
+        }
+        .None => "HTTP ${r.status}"
+    }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn flag(on: bool) -> str {
+    if on { "1" } else { "0" }
+}
+
+priv fn opt_param(mut qs: str, key: str, val: str) {
+    if val.is_empty() { return }
+    std.text.push(mut qs, "&${key}=${url_encode(val)}")
+}
+
+pub fn json_req(method: str, url: str, body: str) -> web.FetchReq {
+    let r = web.FetchReq.new(method, url)
+    r.header("Content-Type", "application/json")
+    r.body = body.clone()
+    r
+}
+
+// ── Auth ─────────────────────────────────────────────────────────────────────
+
+pub fn get_auth_me() -> web.FetchReq {
+    web.FetchReq.new("GET", "/api/auth/me")
+}
+
+pub fn post_auth_session(token: str) -> web.FetchReq {
+    json_req("POST", "/api/auth/session", std.json.encode(AuthSessionBody { token: token.clone() }))
+}
+
+pub fn post_auth_logout() -> web.FetchReq {
+    json_req("POST", "/api/auth/logout", "{}")
+}
+
+// ── Inbox & boards ───────────────────────────────────────────────────────────
+
+pub fn get_inbox() -> web.FetchReq {
+    web.FetchReq.new("GET", "/api/inbox")
+}
+
+pub fn get_boards() -> web.FetchReq {
+    web.FetchReq.new("GET", "/api/boards")
+}
+
+pub fn post_boards(body: EnsureBoardBody) -> web.FetchReq {
+    json_req("POST", "/api/boards", std.json.encode(body))
+}
+
+pub fn post_tidy(slug: str) -> web.FetchReq {
+    json_req("POST", "/api/boards/${url_encode(slug)}/tidy", std.json.encode(TidyReqBody {}))
+}
+
+// ── Cards & events ───────────────────────────────────────────────────────────
+
+/// Server-side board card filters (query flags plus the search text and tag).
+@derive(Copy, Eq, Show)
+pub struct CardQueryFlags {
+    pub include_done: bool
+    pub needs_human: bool
+}
+
+pub fn get_board_cards(slug: str, search_q: str, tag: str, flags: CardQueryFlags) -> web.FetchReq {
+    let qs = "view=compact&include_done=${flag(flags.include_done)}&needs_human=${flag(flags.needs_human)}"
+    opt_param(mut qs, "q", search_q)
+    opt_param(mut qs, "tag", tag)
+    web.FetchReq.new("GET", "/api/boards/${url_encode(slug)}/cards?${qs}")
+}
+
+pub fn get_board_events(slug: str, since_id: u64, limit: u64) -> web.FetchReq {
+    web.FetchReq.new("GET", "/api/boards/${url_encode(slug)}/events?since_id=${since_id}&limit=${limit}")
+}
+
+pub fn get_card(id: u64) -> web.FetchReq {
+    web.FetchReq.new("GET", "/api/cards/${id}")
+}
+
+pub fn patch_card(id: u64, body_json: str) -> web.FetchReq {
+    json_req("PATCH", "/api/cards/${id}", body_json)
+}
+
+pub fn delete_card(id: u64) -> web.FetchReq {
+    web.FetchReq.new("DELETE", "/api/cards/${id}")
+}
+
+pub fn put_card_by_key(slug: str, key: str, body: UpsertCardBody) -> web.FetchReq {
+    json_req("PUT", "/api/boards/${url_encode(slug)}/cards/by-key/${url_encode(key)}", std.json.encode(body))
+}
+
+pub fn post_move(id: u64, body: MoveReqBody) -> web.FetchReq {
+    json_req("POST", "/api/cards/${id}/move", std.json.encode(body))
+}
+
+pub fn post_approve(id: u64, body: ApproveReqBody) -> web.FetchReq {
+    json_req("POST", "/api/cards/${id}/approve", std.json.encode(body))
+}
+
+pub fn post_release(id: u64) -> web.FetchReq {
+    json_req("POST", "/api/cards/${id}/release", "{}")
+}
+
+pub fn post_comment(id: u64, body: CommentReqBody) -> web.FetchReq {
+    json_req("POST", "/api/cards/${id}/comments", std.json.encode(body))
+}
+
+pub fn post_dep(id: u64, blocked_by_id: u64, remove: bool) -> web.FetchReq {
+    json_req("POST", "/api/cards/${id}/deps", std.json.encode(DepReqBody { blocked_by_id, remove }))
+}
+
+pub fn post_undo_event(id: u64) -> web.FetchReq {
+    json_req("POST", "/api/events/${id}/undo", "{}")
+}
+
+pub fn post_rollback(body: RollbackReqBody) -> web.FetchReq {
+    json_req("POST", "/api/rollback", std.json.encode(body))
+}

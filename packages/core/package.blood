@@ -1,0 +1,5 @@
+Package {
+    name: "todo.core"
+    deps: [Dep { name: "regex", source: .Blood }]
+    caps: []
+}

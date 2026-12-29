@@ -1,0 +1,471 @@
+namespace todo.core
+
+pub const CAP_READ: u64 = 1
+pub const CAP_WRITE: u64 = 2
+pub const CAP_MOVE: u64 = 4
+pub const CAP_CLAIM: u64 = 8
+pub const CAP_COMMENT: u64 = 16
+pub const CAP_DELETE: u64 = 32
+pub const CAP_ADMIN: u64 = 64
+pub const CAP_ALL: u64 = 127
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct CardId { pub raw: u64 }
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct BoardId { pub raw: u64 }
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct ColumnId { pub raw: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActorKind { Human, Agent }
+
+@derive(Eq, Show, std.Json)
+pub enum ScopeBoards { All, Allow { boards: Vec<str> } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BoardPolicy { Default, Outreach }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColumnKind {
+    Active
+    InProgress
+    WaitingHuman
+    Waiting
+    Replied
+    Parked
+    Done
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AssigneeKind { Any, Human, Agent }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CommentKind { Note, Handoff, Decision, Artifact }
+
+@derive(Eq, Show, std.Json)
+pub enum PatchOpt<T> {
+    Keep
+    Clear
+    Set { value: T }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub id: str
+    pub text: str
+    pub done: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Tag {
+    pub name: str
+    pub color: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HandoffPrompt {
+    pub ask: str
+    pub kind: str
+    pub options: Vec<str>
+    pub artifacts: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimInfo {
+    pub actor: str
+    pub run_id: Option<str>
+    pub expires_unix: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthStamp {
+    pub actor_id: str
+    pub run_id: Option<str>
+    pub is_agent: bool
+    pub is_human: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Board {
+    pub id: u64
+    pub slug: str
+    pub title: str
+    pub policy: BoardPolicy
+    pub wip_limit: Option<u64>
+    pub human_only_cols: Vec<str>
+    pub position: f64
+    pub archived: bool
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Column {
+    pub id: u64
+    pub board_id: u64
+    pub slug: str
+    pub title: str
+    pub kind: ColumnKind
+    pub is_default: bool
+    pub position: f64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Card {
+    pub id: u64
+    pub board_id: u64
+    pub column_id: u64
+    pub external_key: Option<str>
+    pub title: str
+    pub body_md: str
+    pub steps: Vec<Step>
+    pub tags: Vec<Tag>
+    pub meta_json: str
+    pub starred: bool
+    pub due_at: Option<str>
+    pub rank: f64
+    pub version: u64
+    pub assignee_kind: AssigneeKind
+    pub needs_human: bool
+    pub human_prompt: Option<HandoffPrompt>
+    pub claim_actor: Option<str>
+    pub claim_run_id: Option<str>
+    pub claim_expires_at: Option<i64>
+    pub created_by: str
+    pub updated_by: str
+    pub created_at: str
+    pub updated_at: str
+    pub closed_at: Option<str>
+    pub deleted_at: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardSummary {
+    pub id: u64
+    pub board_slug: str
+    pub column_slug: str
+    pub column_kind: ColumnKind
+    pub external_key: Option<str>
+    pub title: str
+    pub tags: Vec<Tag>
+    pub starred: bool
+    pub due_at: Option<str>
+    pub rank: f64
+    pub version: u64
+    pub assignee_kind: AssigneeKind
+    pub needs_human: bool
+    pub claim: Option<ClaimInfo>
+    pub blocked_by: Vec<u64>
+    pub steps_done: u64
+    pub steps_total: u64
+    pub updated_by: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Comment {
+    pub id: u64
+    pub card_id: u64
+    pub actor: str
+    pub kind: CommentKind
+    pub body_md: str
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardDetail {
+    pub card: Card
+    pub board_slug: str
+    pub column_slug: str
+    pub column_kind: ColumnKind
+    pub comments: Vec<Comment>
+    pub blocked_by: Vec<u64>
+    pub blocks: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardPatch {
+    pub expect_version: Option<u64> = .None
+    pub idempotency_key: Option<str> = .None
+    pub reason: str = ""
+    pub title: Option<str> = .None
+    pub body_md: Option<str> = .None
+    pub steps: Option<Vec<Step>> = .None
+    pub tags: Option<Vec<Tag>> = .None
+    pub meta_json: Option<str> = .None
+    pub starred: Option<bool> = .None
+    pub due_at: PatchOpt<str> = .Keep
+    pub rank: Option<f64> = .None
+    pub assignee_kind: Option<AssigneeKind> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardDraft {
+    pub title: str
+    pub column: Option<str> = .None
+    pub rank: Option<f64> = .None
+    pub body_md: str = ""
+    pub steps: Vec<Step> = []
+    pub tags: Vec<Tag> = []
+    pub meta_json: str = "{}"
+    pub due_at: Option<str> = .None
+    pub starred: bool = false
+    pub assignee_kind: AssigneeKind = .Any
+    pub expect_version: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardSpec {
+    pub slug: str
+    pub title: str
+    pub policy: BoardPolicy = .Default
+    pub wip_limit: Option<u64> = .None
+    pub human_only_cols: Vec<str> = []
+    pub columns: Vec<ColumnSpec> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnSpec {
+    pub slug: str
+    pub title: str
+    pub kind: ColumnKind
+    pub is_default: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    pub id: u64
+    pub board_id: u64
+    pub board_slug: str
+    pub card_id: Option<u64>
+    pub external_key: Option<str>
+    pub kind: str
+    pub actor: str
+    pub run_id: Option<str>
+    pub reason: str
+    pub idempotency_key: Option<str>
+    pub from_col: Option<str>
+    pub to_col: Option<str>
+    pub to_kind: Option<str>
+    pub before_version: Option<u64>
+    pub after_version: Option<u64>
+    pub before_json: Option<str>
+    pub after_json: Option<str>
+    pub created_at: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardSummary {
+    pub board: Board
+    pub columns: Vec<Column>
+    pub open_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardSnapshot {
+    pub board: Board
+    pub columns: Vec<Column>
+    pub cards: Vec<CardSummary>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardQuery {
+    pub column: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub q: Option<str> = .None
+    pub unclaimed_only: bool = false
+    pub needs_human: bool = false
+    pub include_done: bool = false
+    pub full: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimNextReq {
+    pub column: Option<str> = .None
+    pub ttl_secs: u64 = 600
+    pub run_id: Option<str> = .None
+    pub auto_start: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimReq {
+    pub ttl_secs: u64 = 600
+    pub run_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimReceipt {
+    pub card: CardDetail
+    pub lease_expires_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClaimedCard {
+    pub card: CardDetail
+    pub lease_expires_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HandoffReq {
+    pub expect_version: Option<u64> = .None
+    pub ask: str
+    pub kind: str = "decision"
+    pub options: Vec<str> = []
+    pub artifacts: Vec<str> = []
+    pub to_column: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApproveReq {
+    pub note: str = ""
+    pub choice: str = ""
+    pub to_col: Option<str> = .None
+    pub expect_version: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MoveReq {
+    pub column: str
+    pub rank: Option<f64> = .None
+    pub expect_version: Option<u64> = .None
+    pub reason: str = ""
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommentReq {
+    pub body_md: str
+    pub kind: CommentKind = .Note
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpsertOutcome {
+    pub card: CardDetail
+    pub created: bool
+    pub idempotent_replay: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidyReport {
+    pub moved: u64
+    pub card_ids: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UndoReport {
+    pub event_id: u64
+    pub card_id: u64
+    pub restored_version: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RollbackReport {
+    pub dry_run: bool
+    pub affected: u64
+    pub card_ids: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DigestRow {
+    pub actor: str
+    pub moved: u64
+    pub handoffs: u64
+    pub patches: u64
+    pub conflicts: u64
+    pub burst_trips: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxBriefing {
+    pub needs_human: Vec<CardSummary>
+    pub morning_plate: Vec<CardSummary>
+    pub agent_digest: Vec<DigestRow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardDepsReport {
+    pub card_id: u64
+    pub blocked_by: Vec<u64>
+    pub blocks: Vec<u64>
+}
+
+pub fn column_kind_slug(k: ColumnKind) -> str {
+    match k {
+        .Active => "active"
+        .InProgress => "in_progress"
+        .WaitingHuman => "waiting_human"
+        .Waiting => "waiting"
+        .Replied => "replied"
+        .Parked => "parked"
+        .Done => "done"
+    }
+}
+
+pub fn parse_column_kind(s: str) -> ColumnKind {
+    if s == "active" { .Active }
+    else if s == "in_progress" { .InProgress }
+    else if s == "waiting_human" { .WaitingHuman }
+    else if s == "waiting" { .Waiting }
+    else if s == "replied" { .Replied }
+    else if s == "parked" { .Parked }
+    else if s == "done" { .Done }
+    else { .Active }
+}
+
+pub fn parse_board_policy(s: str) -> BoardPolicy {
+    if s == "outreach" { .Outreach } else { .Default }
+}
+
+pub fn board_policy_slug(p: BoardPolicy) -> str {
+    match p { .Default => "default", .Outreach => "outreach" }
+}
+
+pub fn assignee_slug(a: AssigneeKind) -> str {
+    match a { .Any => "any", .Human => "human", .Agent => "agent" }
+}
+
+pub fn parse_assignee(s: str) -> AssigneeKind {
+    if s == "human" { .Human } else if s == "agent" { .Agent } else { .Any }
+}
+
+pub fn comment_kind_slug(k: CommentKind) -> str {
+    match k { .Note => "note", .Handoff => "handoff", .Decision => "decision", .Artifact => "artifact" }
+}
+
+pub fn parse_comment_kind(s: str) -> CommentKind {
+    if s == "handoff" { .Handoff } else if s == "decision" { .Decision }
+    else if s == "artifact" { .Artifact } else { .Note }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthInfo {
+    pub ok: bool
+    pub version: str
+    pub db_ok: bool
+    pub uptime_secs: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardMeta {
+    pub id: u64
+    pub slug: str
+    pub policy: BoardPolicy
+    pub human_only_cols: Vec<str>
+    pub wip_limit: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardPolicyMeta {
+    pub card_id: u64
+    pub board_slug: str
+    pub board_policy: BoardPolicy
+    pub version: u64
+    pub last_actor: str
+    pub claim_actor: Option<str>
+    pub claim_expires_at: Option<i64>
+    pub column_slug: str
+    pub column_kind: ColumnKind
+}

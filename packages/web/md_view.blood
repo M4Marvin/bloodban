@@ -1,0 +1,379 @@
+/// Pure Blood Markdown -> native `web.View<Msg>` renderer. No trusted raw HTML
+/// anywhere: every text node goes through `v.text` (auto-escaped) and every link URL
+/// is validated with `web.SafeUrl`.
+namespace todo.web
+
+@derive(Eq, Show)
+pub struct CodeBlock {
+    pub lang: str
+    pub code: str
+}
+
+@derive(Eq, Show)
+pub enum MdBlock {
+    Heading { level: u8, text: str }
+    Paragraph { text: str }
+    Bullets { items: Vec<str> }
+    Code { lang: str, code: str }
+}
+
+/// Exact Unicode scalar value count (not bytes).
+pub fn char_count(s: str) -> u64 {
+    let n = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+}
+
+priv fn is_bullet(s: str) -> bool {
+    s.starts_with("- ") || s.starts_with("* ")
+}
+
+priv fn is_checklist(item: str) -> bool {
+    let t = item.trim()
+    t.starts_with("[ ]") || t.starts_with("[x]") || t.starts_with("[X]")
+}
+
+/// Heading level 1..6, or 0 when the line is not an ATX heading.
+priv fn heading_level(raw: str) -> u64 {
+    let n = 0u64
+    while n < raw.len() && raw.byte(n) == '#' { n += 1u64 }
+    if n == 0u64 || n > 6u64 { return 0u64 }
+    if n == raw.len() { return n }
+    if raw.byte(n) == ' ' { n } else { 0u64 }
+}
+
+pub fn extract_code_blocks(md: str) -> Vec<CodeBlock> {
+    let out: Vec<CodeBlock> = []
+    let blocks = parse_md(md)
+    for b in move blocks {
+        match b {
+            .Code { lang, code } => out.push(CodeBlock { lang, code })
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn parse_md(md: str) -> Vec<MdBlock> {
+    parse_md_options(md, false)
+}
+
+/// Parses Markdown into blocks. `skip_checklist` drops lines that look like `- [ ]` / `- [x]`.
+pub fn parse_md_options(md: str, skip_checklist: bool) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    let lines = md.split("\n")
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        let raw = strip_cr(lines[i].clone())
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            i += 1u64
+        } else if trimmed.starts_with("```") {
+            let lang = trimmed[3u64..trimmed.len()].trim().clone()
+            let buf = std.bytes.Bytes.new()
+            i += 1u64
+            let open = true
+            while i < n && open {
+                let l2 = strip_cr(lines[i].clone())
+                if l2.trim().starts_with("```") {
+                    i += 1u64
+                    open = false
+                } else {
+                    if buf.len() > 0u64 { buf.push_byte(10u8) }
+                    buf.push_str(l2)
+                    i += 1u64
+                }
+            }
+            out.push(.Code { lang, code: buf.to_str() ?? "" })
+        } else if heading_level(raw) > 0u64 {
+            let lvl = heading_level(raw)
+            let full = raw.trim()
+            let text = full[lvl..full.len()].trim().clone()
+            let level: u8 = if lvl > 4u64 { 4u8 } else { lvl.to_u8() }
+            out.push(.Heading { level, text })
+            i += 1u64
+        } else if is_bullet(trimmed) {
+            let items: Vec<str> = []
+            let more = true
+            while i < n && more {
+                let lt = strip_cr(lines[i].clone()).trim().clone()
+                if is_bullet(lt) {
+                    let item = lt[2u64..lt.len()].trim().clone()
+                    if !(skip_checklist && is_checklist(item)) { items.push(item) }
+                    i += 1u64
+                } else {
+                    more = false
+                }
+            }
+            if items.len() > 0u64 { out.push(.Bullets { items }) }
+        } else {
+            let buf = std.bytes.Bytes.new()
+            let more = true
+            while i < n && more {
+                let l = strip_cr(lines[i].clone())
+                let lt = l.trim().clone()
+                if lt.is_empty() || lt.starts_with("```") || heading_level(l) > 0u64 || is_bullet(lt) {
+                    more = false
+                } else {
+                    if buf.len() > 0u64 { buf.push_byte(32u8) }
+                    buf.push_str(lt)
+                    i += 1u64
+                }
+            }
+            let text = buf.to_str() ?? ""
+            if !text.is_empty() { out.push(.Paragraph { text }) }
+        }
+    }
+    out
+}
+
+// ── Inline spans ──────────────────────────────────────────────────────────────
+
+priv fn find_byte(text: str, ch: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == ch { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_str(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    let at = std.text.find_from(text, needle, from) ?? text.len()
+    if at >= text.len() { .None } else { .Some(at) }
+}
+
+@derive(Eq, Show)
+pub enum InlineTok {
+    Text(str)
+    Code(str)
+    BoldOpen
+    BoldClose
+    LinkOpen(str)
+    LinkClose
+}
+
+priv fn flush_tok(mut buf: std.bytes.Bytes, mut out: Vec<InlineTok>) {
+    if buf.len() == 0u64 { return }
+    let s = buf.to_str() ?? ""
+    buf.clear()
+    if !s.is_empty() { out.push(InlineTok.Text(s)) }
+}
+
+/// Tokenizes inline Markdown into a flat stream of open/close marks so linking needs no
+/// recursive view closures.
+priv fn tokenize_inline(text: str, mut out: Vec<InlineTok>) {
+    let buf = std.bytes.Bytes.new()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '`' {
+            match find_byte(text, '`', i + 1u64) {
+                .Some(j) => {
+                    flush_tok(mut buf, mut out)
+                    out.push(InlineTok.Code(text[(i + 1u64)..j].clone()))
+                    i = j + 1u64
+                }
+                .None => {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else if b == '*' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            match find_str(text, "**", i + 2u64) {
+                .Some(j) => {
+                    flush_tok(mut buf, mut out)
+                    out.push(InlineTok.BoldOpen)
+                    tokenize_inline(text[(i + 2u64)..j].clone(), mut out)
+                    out.push(InlineTok.BoldClose)
+                    i = j + 2u64
+                }
+                .None => {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else if b == '[' {
+            match link_at(text, i) {
+                .Some(link) => {
+                    match web.SafeUrl.parse(link.url.clone()) {
+                        .Some(u) => {
+                            flush_tok(mut buf, mut out)
+                            out.push(InlineTok.LinkOpen(u.as_str().to_owned()))
+                            tokenize_inline(link.label.clone(), mut out)
+                            out.push(InlineTok.LinkClose)
+                        }
+                        .None => {
+                            // Unsafe scheme: keep the raw text, escaped by v.text.
+                            buf.push_str(text[i..link.end].clone())
+                        }
+                    }
+                    i = link.end
+                }
+                .None => {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    flush_tok(mut buf, mut out)
+}
+
+/// Emits the token stream: code spans, bold, and SafeUrl-checked links only.
+pub fn draw_inline_tokens(toks: Vec<InlineTok>, mut v: web.View<Msg>) {
+    for t in toks {
+        match t {
+            .Text(s) => {
+                v.text(s)
+            }
+            .Code(c) => {
+                v.code { v =>
+                    v.class("md-code")
+                    v.text(c)
+                }
+            }
+            .BoldOpen => {
+                let _ = v.open("strong")
+                v.attr("class", "md-strong")
+            }
+            .BoldClose => v.close(),
+            .LinkOpen(u) => {
+                let _ = v.open("a")
+                v.attr("href", u)
+                v.attr("class", "md-link")
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener noreferrer")
+            }
+            .LinkClose => v.close(),
+        }
+    }
+}
+
+/// Renders inline Markdown: code spans, **bold**, and [label](url) through SafeUrl.
+pub fn render_inline(text: str, mut v: web.View<Msg>) {
+    let toks: Vec<InlineTok> = []
+    tokenize_inline(text.clone(), mut toks)
+    draw_inline_tokens(toks, mut v)
+}
+@derive(Eq, Show)
+pub struct MdLink {
+    pub label: str
+    pub url: str
+    /// Byte offset just past the closing `)`.
+    pub end: u64
+}
+
+/// Parses `[label](url)` at `at`; `.None` when the shape is not a complete link.
+pub fn link_at(text: str, at: u64) -> Option<MdLink> {
+    let mid = match find_str(text, "](", at + 1u64) {
+        .Some(m) => m
+        .None => return .None
+    }
+    let close = match find_byte(text, ')', mid + 2u64) {
+        .Some(c) => c
+        .None => return .None
+    }
+    let label = text[(at + 1u64)..mid].clone()
+    let url = text[(mid + 2u64)..close].trim().clone()
+    .Some(MdLink { label, url, end: close + 1u64 })
+}
+
+// ── Block renderer ────────────────────────────────────────────────────────────
+
+pub fn draw_md(mut v: web.View<Msg>, md: str) {
+    draw_md_options(mut v, md, false, .None)
+}
+
+/// Renders Markdown with optional checklist filtering and inline Copy/Copied! feedback.
+pub fn draw_md_options(mut v: web.View<Msg>, md: str, skip_checklist: bool, copied: Option<u32>) {
+    let blocks = parse_md_options(md, skip_checklist)
+    let code_idx = 0u32
+    for b in move blocks {
+        match b {
+            .Heading { level, text } => {
+                if level == 1u8 {
+                    v.h1 { v =>
+                        v.class("md-h")
+                        render_inline(text, mut v)
+                    }
+                } else if level == 2u8 {
+                    v.h2 { v =>
+                        v.class("md-h")
+                        render_inline(text, mut v)
+                    }
+                } else if level == 3u8 {
+                    v.h3 { v =>
+                        v.class("md-h")
+                        render_inline(text, mut v)
+                    }
+                } else {
+                    v.h4 { v =>
+                        v.class("md-h")
+                        render_inline(text, mut v)
+                    }
+                }
+            }
+            .Paragraph { text } => {
+                v.p { v =>
+                    v.class("md-p")
+                    render_inline(text, mut v)
+                }
+            }
+            .Bullets { items } => {
+                v.ul { v =>
+                    v.class("md-ul")
+                    for item in items {
+                        v.li { v =>
+                            v.class("md-li")
+                            render_inline(item, mut v)
+                        }
+                    }
+                }
+            }
+            .Code { lang, code } => {
+                let chars = char_count(code)
+                let label = if lang.is_empty() { "text".clone() } else { lang.clone() }
+                v.div { v =>
+                    v.class("code-block")
+                    v.div { v =>
+                        v.class("code-block__head")
+                        v.span { v =>
+                            v.class("code-block__lang")
+                            v.text(label)
+                        }
+                        v.span { v =>
+                            v.class("code-block__count")
+                            v.text("${chars} chars")
+                        }
+                        let is_copied = match copied {
+                            .Some(ci) => ci == code_idx
+                            .None => false
+                        }
+                        v.button { v =>
+                            v.type_attr("button")
+                            v.class(if is_copied { "code-block__copy is-copied" } else { "code-block__copy" })
+                            v.on_click(.CopyBlock(code_idx))
+                            v.text(if is_copied { "Copied!" } else { "Copy" })
+                        }
+                    }
+                    v.pre { v =>
+                        v.class("code-block__pre")
+                        v.code { v => v.text(code) }
+                    }
+                }
+                code_idx += 1u32
+            }
+        }
+    }
+}

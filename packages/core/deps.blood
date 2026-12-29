@@ -1,0 +1,28 @@
+namespace todo.core
+
+@derive(Eq, Show, std.Json)
+pub struct DepEdge {
+    pub card_id: u64
+    pub blocked_by_id: u64
+}
+
+/// True when adding card_id blocked_by blocked_by_id would create a cycle.
+pub fn would_cycle(edges: Vec<DepEdge>, card_id: u64, blocked_by_id: u64) -> bool {
+    if card_id == blocked_by_id { return true }
+    let frontier: Vec<u64> = [blocked_by_id]
+    let seen: Vec<u64> = []
+    let idx: u64 = 0
+    while idx < frontier.len() {
+        let cur = frontier[idx]
+        idx += 1
+        if cur == card_id { return true }
+        if seen.contains(cur) { continue }
+        seen.push(cur)
+        for e in edges {
+            if e.card_id == cur && !seen.contains(e.blocked_by_id) {
+                frontier.push(e.blocked_by_id)
+            }
+        }
+    }
+    false
+}

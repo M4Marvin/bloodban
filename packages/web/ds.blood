@@ -1,0 +1,608 @@
+/// Design-system UI primitives for the todo SPA. Pure view helpers, no wiring.
+namespace todo.web
+
+@derive(Copy, Eq, Show)
+pub enum BtnVariant {
+    Primary
+    Secondary
+    Ghost
+    Success
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum BtnSize {
+    Sm
+    Md
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Neutral
+    Accent
+    Ok
+    Warn
+    Danger
+    Gold
+    Agent
+}
+
+fn variant_class(variant: BtnVariant) -> str {
+    match variant {
+        .Primary => "primary"
+        .Secondary => "secondary"
+        .Ghost => "ghost"
+        .Success => "success"
+        .Danger => "danger"
+    }
+}
+
+fn size_class(size: BtnSize) -> str {
+    match size {
+        .Sm => "sm"
+        .Md => "md"
+    }
+}
+
+fn tone_class(tone: Tone) -> str {
+    match tone {
+        .Neutral => "neutral"
+        .Accent => "accent"
+        .Ok => "ok"
+        .Warn => "warn"
+        .Danger => "danger"
+        .Gold => "gold"
+        .Agent => "agent"
+    }
+}
+
+pub fn ds_kbd(key: str, mut v: web.View<Msg>) {
+    v.kbd { v =>
+        v.class("ds-kbd")
+        v.text(key)
+    }
+}
+
+/// Standard button: `type="button"`, variant + size classes, optional kbd hint.
+pub fn ds_btn(variant: BtnVariant, size: BtnSize, label: str, kbd: Option<str>, msg: Msg, mut v: web.View<Msg>) {
+    let cls = "ds-btn ds-btn--${variant_class(variant)} ds-btn--${size_class(size)}"
+    v.button { v =>
+        v.class(cls)
+        v.type_attr("button")
+        v.on_click(msg)
+        v.span { v => v.class("ds-btn__label"); v.text(label) }
+        match kbd {
+            .Some(k) => ds_kbd(k, mut v)
+            .None => ()
+        }
+    }
+}
+
+/// Submit button for forms: `type="submit"` (the enclosing form binds submit).
+pub fn ds_submit_btn(variant: BtnVariant, size: BtnSize, label: str, kbd: Option<str>, mut v: web.View<Msg>) {
+    let cls = "ds-btn ds-btn--${variant_class(variant)} ds-btn--${size_class(size)}"
+    v.button { v =>
+        v.class(cls)
+        v.type_attr("submit")
+        v.span { v => v.class("ds-btn__label"); v.text(label) }
+        match kbd {
+            .Some(k) => ds_kbd(k, mut v)
+            .None => ()
+        }
+    }
+}
+
+pub fn ds_badge(tone: Tone, text: str, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.class("ds-badge ds-badge--${tone_class(tone)}")
+        v.text(text)
+    }
+}
+
+pub fn ds_pill(label: str, active: bool, count: Option<u64>, msg: Msg, mut v: web.View<Msg>) {
+    let cls = if active { "ds-pill is-active" } else { "ds-pill" }
+    v.button { v =>
+        v.class(cls)
+        v.type_attr("button")
+        v.attr("aria-pressed", if active { "true" } else { "false" })
+        v.on_click(msg)
+        v.span { v => v.class("ds-pill__label"); v.text(label) }
+        match count {
+            .Some(n) => {
+                v.span { v =>
+                    v.class("ds-pill__count")
+                    v.text("${n}")
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+/// Diegetic progress track + bar + tabular label. Bar width is clamped to 0..100%.
+pub fn ds_progress(done: u64, total: u64, warn_at_cap: bool, mut v: web.View<Msg>) {
+    let clamped = if total > 0u64 && done > total { total } else { done }
+    let pct = if total == 0u64 { 0u64 } else { (clamped * 100u64) / total }
+    let warn = warn_at_cap && total > 0u64 && clamped >= total
+    let cls = if warn { "ds-progress is-warn" } else { "ds-progress" }
+    v.div { v =>
+        v.class(cls)
+        v.div { v =>
+            v.class("ds-progress__track")
+            v.div { v =>
+                v.class("ds-progress__bar")
+                v.style_attr("width: ${pct}%")
+            }
+        }
+        v.span { v =>
+            v.class("ds-progress__label")
+            v.text("${clamped}/${total}")
+        }
+    }
+}
+
+/// Teaching empty state: title, guidance, and one optional action button.
+pub fn ds_empty_state(
+    title: str,
+    guidance: str,
+    action_label: Option<str>,
+    action_kbd: Option<str>,
+    action_msg: Option<Msg>,
+    mut v: web.View<Msg>,
+) {
+    v.div { v =>
+        v.class("ds-empty")
+        v.h3 { v => v.class("ds-empty__title"); v.text(title) }
+        v.p { v => v.class("ds-empty__guidance"); v.text(guidance) }
+        match action_label {
+            .Some(lbl) => {
+                match action_msg {
+                    .Some(m) => {
+                        v.div { v =>
+                            v.class("ds-empty__actions")
+                            ds_btn(.Primary, .Md, lbl, action_kbd, m, mut v)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn ds_section_head(title: str, count: Option<u64>, subtitle: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ds-section-head")
+        v.h2 { v => v.class("ds-section-head__title"); v.text(title) }
+        match count {
+            .Some(n) => {
+                v.span { v =>
+                    v.class("ds-section-head__count")
+                    v.text("${n}")
+                }
+            }
+            .None => ()
+        }
+        if !subtitle.is_empty() {
+            v.p { v => v.class("ds-section-head__subtitle"); v.text(subtitle) }
+        }
+    }
+}
+
+/// Skeleton matching Inbox geometry: section head + three card blocks.
+pub fn ds_skeleton_inbox(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ds-skeleton ds-skeleton--inbox")
+        v.aria_hidden()
+        v.div { v => v.class("ds-skeleton__block ds-skeleton__block--head") }
+        for i in 0..3u64 {
+            v.div { v =>
+                v.class("ds-skeleton__card")
+                v.div { v => v.class("ds-skeleton__line ds-skeleton__line--title") }
+                v.div { v => v.class("ds-skeleton__line ds-skeleton__line--meta") }
+            }
+        }
+    }
+}
+
+/// Skeleton matching Board geometry: three columns of card blocks.
+pub fn ds_skeleton_board(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ds-skeleton ds-skeleton--board")
+        v.aria_hidden()
+        for i in 0..3u64 {
+            v.div { v =>
+                v.class("ds-skeleton__column")
+                v.div { v => v.class("ds-skeleton__line ds-skeleton__line--title") }
+                for j in 0..2u64 {
+                    v.div { v =>
+                        v.class("ds-skeleton__card")
+                        v.div { v => v.class("ds-skeleton__line ds-skeleton__line--body") }
+                        v.div { v => v.class("ds-skeleton__line ds-skeleton__line--meta") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Skeleton matching the CardDialog geometry: main pane + action rail.
+pub fn ds_skeleton_dialog(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ds-skeleton ds-skeleton--dialog")
+        v.aria_hidden()
+        v.div { v =>
+            v.class("ds-skeleton__dialog-grid")
+            v.div { v =>
+                v.class("ds-skeleton__panel ds-skeleton__panel--main")
+                v.div { v => v.class("ds-skeleton__block ds-skeleton__block--head") }
+                for i in 0..4u64 {
+                    v.div { v => v.class("ds-skeleton__line ds-skeleton__line--body") }
+                }
+                v.div { v => v.class("ds-skeleton__line ds-skeleton__line--meta") }
+            }
+            v.div { v =>
+                v.class("ds-skeleton__panel ds-skeleton__panel--rail")
+                for i in 0..4u64 {
+                    v.div { v => v.class("ds-skeleton__line ds-skeleton__line--body") }
+                }
+            }
+        }
+    }
+}
+
+// ── Icons: pure Blood SVG (Lucide geometry, currentColor stroke) ─────────────
+
+priv fn svg_frame(size: u32, mut v: web.View<Msg>) {
+    v.attr("width", "${size}")
+    v.attr("height", "${size}")
+    v.attr("fill", "none")
+    v.attr("stroke", "currentColor")
+    v.attr("stroke-width", "2")
+    v.attr("stroke-linecap", "round")
+    v.attr("stroke-linejoin", "round")
+    v.attr("aria-hidden", "true")
+    v.attr("focusable", "false")
+}
+
+pub fn ds_brand_mark(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        s.attr("width", "${size}")
+        s.attr("height", "${size}")
+        s.attr("fill", "none")
+        s.attr("stroke", "var(--accent)")
+        s.attr("stroke-width", "2.4")
+        s.attr("stroke-linecap", "round")
+        s.attr("stroke-linejoin", "round")
+        s.attr("aria-hidden", "true")
+        s.attr("focusable", "false")
+        s.svg_path("M5 12.5l4.5 4.5L19 6.5")
+    }
+}
+
+pub fn ds_icon_search(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_circle { c =>
+            c.attr("cx", "11")
+            c.attr("cy", "11")
+            c.attr("r", "8")
+        }
+        s.svg_path("m21 21-4.3-4.3")
+    }
+}
+
+pub fn ds_icon_inbox(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M22 12h-6l-2 3h-4l-2-3H2")
+        s.svg_path("M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z")
+    }
+}
+
+pub fn ds_icon_plus(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M5 12h14")
+        s.svg_path("M12 5v14")
+    }
+}
+
+pub fn ds_icon_panel_close(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_rect { r =>
+            r.attr("x", "3")
+            r.attr("y", "3")
+            r.attr("width", "18")
+            r.attr("height", "18")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M9 3v18")
+        s.svg_path("m16 15-3-3 3-3")
+    }
+}
+
+pub fn ds_icon_panel_open(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_rect { r =>
+            r.attr("x", "3")
+            r.attr("y", "3")
+            r.attr("width", "18")
+            r.attr("height", "18")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M9 3v18")
+        s.svg_path("m14 9 3 3-3 3")
+    }
+}
+
+pub fn ds_icon_sun(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_circle { c =>
+            c.attr("cx", "12")
+            c.attr("cy", "12")
+            c.attr("r", "4")
+        }
+        s.svg_path("M12 2v2")
+        s.svg_path("M12 20v2")
+        s.svg_path("m4.93 4.93 1.41 1.41")
+        s.svg_path("m17.66 17.66 1.41 1.41")
+        s.svg_path("M2 12h2")
+        s.svg_path("M20 12h2")
+        s.svg_path("m6.34 17.66-1.41 1.41")
+        s.svg_path("m19.07 4.93-1.41 1.41")
+    }
+}
+
+pub fn ds_icon_moon(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z")
+    }
+}
+
+pub fn ds_icon_logout(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4")
+        s.svg_path("m16 17 5-5-5-5")
+        s.svg_path("M21 12H9")
+    }
+}
+
+pub fn ds_icon_menu(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M4 6h16")
+        s.svg_path("M4 12h16")
+        s.svg_path("M4 18h16")
+    }
+}
+
+pub fn ds_icon_chevron_down(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("m6 9 6 6 6-6")
+    }
+}
+
+pub fn ds_icon_help(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_circle { c =>
+            c.attr("cx", "12")
+            c.attr("cy", "12")
+            c.attr("r", "10")
+        }
+        s.svg_path("M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3")
+        s.svg_path("M12 17h.01")
+    }
+}
+
+pub fn ds_icon_chevron_right(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("m9 18 6-6-6-6")
+    }
+}
+
+pub fn ds_icon_calendar(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_rect { r =>
+            r.attr("x", "3")
+            r.attr("y", "4")
+            r.attr("width", "18")
+            r.attr("height", "18")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M16 2v4")
+        s.svg_path("M8 2v4")
+        s.svg_path("M3 10h18")
+    }
+}
+
+pub fn ds_icon_check(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M20 6 9 17l-5-5")
+    }
+}
+
+pub fn ds_icon_x(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M18 6 6 18")
+        s.svg_path("m6 6 12 12")
+    }
+}
+
+pub fn ds_icon_pencil(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z")
+        s.svg_path("m15 5 4 4")
+    }
+}
+
+pub fn ds_icon_circle(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_circle { c =>
+            c.attr("cx", "12")
+            c.attr("cy", "12")
+            c.attr("r", "10")
+        }
+    }
+}
+
+pub fn ds_icon_star(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z")
+    }
+}
+
+pub fn ds_icon_star_filled(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        s.attr("width", "${size}")
+        s.attr("height", "${size}")
+        s.attr("fill", "currentColor")
+        s.attr("stroke", "currentColor")
+        s.attr("stroke-width", "1.5")
+        s.attr("stroke-linejoin", "round")
+        s.attr("aria-hidden", "true")
+        s.attr("focusable", "false")
+        s.svg_path("M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z")
+    }
+}
+
+pub fn ds_icon_tag(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z")
+        s.svg_circle { c =>
+            c.attr("cx", "7.5")
+            c.attr("cy", "7.5")
+            c.attr("r", "1")
+        }
+    }
+}
+
+pub fn ds_icon_columns(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_rect { r =>
+            r.attr("x", "3")
+            r.attr("y", "3")
+            r.attr("width", "18")
+            r.attr("height", "18")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M9 3v18")
+        s.svg_path("M15 3v18")
+    }
+}
+
+pub fn ds_icon_list(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M8 6h13")
+        s.svg_path("M8 12h13")
+        s.svg_path("M8 18h13")
+        s.svg_path("M3 6h.01")
+        s.svg_path("M3 12h.01")
+        s.svg_path("M3 18h.01")
+    }
+}
+
+pub fn ds_icon_rotate_ccw(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8")
+        s.svg_path("M3 3v5h5")
+    }
+}
+
+pub fn ds_icon_filter(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M22 3H2l8 9.46V19l4 2v-8.54z")
+    }
+}
+
+pub fn ds_icon_user(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2")
+        s.svg_circle { c =>
+            c.attr("cx", "12")
+            c.attr("cy", "7")
+            c.attr("r", "4")
+        }
+    }
+}
+
+pub fn ds_icon_bot(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_path("M12 8V4H8")
+        s.svg_rect { r =>
+            r.attr("x", "4")
+            r.attr("y", "8")
+            r.attr("width", "16")
+            r.attr("height", "12")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M2 14h2")
+        s.svg_path("M20 14h2")
+        s.svg_path("M15 13v2")
+        s.svg_path("M9 13v2")
+    }
+}
+
+pub fn ds_icon_clock(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_circle { c =>
+            c.attr("cx", "12")
+            c.attr("cy", "12")
+            c.attr("r", "10")
+        }
+        s.svg_path("M12 6v6l4 2")
+    }
+}
+
+pub fn ds_icon_lock(size: u32, mut v: web.View<Msg>) {
+    v.svg("0 0 24 24") { s =>
+        svg_frame(size, mut s)
+        s.svg_rect { r =>
+            r.attr("x", "3")
+            r.attr("y", "11")
+            r.attr("width", "18")
+            r.attr("height", "11")
+            r.attr("rx", "2")
+        }
+        s.svg_path("M7 11V7a5 5 0 0 1 10 0v4")
+    }
+}
+
+/// Flat grouped list section header: semantic dot/swatch + 13/600 title + 11 muted count.
+pub fn ds_list_group_head(title: str, count: u64, swatch_cls: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("list-group__head")
+        v.span { v => v.class(swatch_cls) }
+        v.h2 { v =>
+            v.class("list-group__title")
+            v.text(title)
+        }
+        v.span { v =>
+            v.class("list-group__count")
+            v.text("${count}")
+        }
+    }
+}

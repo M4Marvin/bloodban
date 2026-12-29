@@ -1,0 +1,168 @@
+namespace todo.store
+
+pub fn release_db_state(move state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move state, { move db => bsqlite.Database.close(move db) })
+}
+
+pub fn open_db(path: str) -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    let db = bsqlite.Database.open_rw(path) ?? fail todo.core.StoreError { message: "cannot open database '${path}'" }
+    errdefer bsqlite.Database.close(move db)
+    init_schema(mut db)?
+    std.sync.Shared.new_mutex<bsqlite.Database>(move db)
+}
+
+pub layer Sqlite(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): todo.store.TodoStore needs { std.sys.Fs, std.sys.Clock } {
+    fn health() -> todo.core.HealthInfo {
+        let ok = std.sync.Shared.with_mutex(state, { mut db =>
+            try {
+                let rs = db.query("SELECT 1")?
+                rs.len() > 0
+            } catch {
+                _ => false
+            }
+        })
+        todo.core.HealthInfo { ok, version: "0.1.0", db_ok: ok, uptime_secs: 0 }
+    }
+
+    fn authenticate(raw_token: str, run_id: Option<str>) -> todo.store.VerifiedAuth fails { todo.core.AuthFailed, todo.core.StoreError } {
+        let now_text = now_iso()
+        let found: Option<TokenRow> = std.sync.Shared.with_mutex(state, { mut db =>
+            lookup_token(mut db, raw_token, now_text) ?? Option.None
+        })
+        match found {
+            .Some(row) => auth_from_token(row, run_id)
+            .None => fail todo.core.AuthFailed { message: "invalid or revoked token", hint: "Check the token file" }
+        }
+    }
+
+    fn authenticate_local(is_tty: bool) -> todo.store.VerifiedAuth fails { todo.core.AuthFailed } {
+        local_human_auth(is_tty)?
+    }
+
+    fn board_meta(slug: str) -> todo.core.BoardMeta fails { todo.core.NotFound, todo.core.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut db => board_meta_db(mut db, slug)? })
+    }
+
+    fn card_meta(id: u64) -> todo.core.CardPolicyMeta fails { todo.core.NotFound, todo.core.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut db => card_meta_db(mut db, id)? })
+    }
+
+    fn list_boards(move auth: todo.store.VerifiedAuth) -> Vec<todo.core.BoardSummary> fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        let scope = auth.boards()
+        let _stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => list_boards_db(mut db, scope)? })
+    }
+
+    fn board_cards(move auth: todo.store.VerifiedAuth, slug: str, q: todo.core.CardQuery) -> todo.core.BoardSnapshot fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        let _stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => board_cards_db(mut db, slug, q)? })
+    }
+
+    fn get_card(move auth: todo.store.VerifiedAuth, id: u64) -> todo.core.CardDetail fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        let _stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => get_card_db(mut db, id)? })
+    }
+
+    fn human_inbox(move auth: todo.store.VerifiedAuth, since_iso: Option<str>) -> todo.core.InboxBriefing fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        let scope = auth.boards()
+        let _stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => human_inbox_db(mut db, scope, since_iso)? })
+    }
+
+    fn events_since(move auth: todo.store.VerifiedAuth, slug: str, since_id: u64, limit: u64, wait_secs: u64) -> Vec<todo.core.Event> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.StoreError } {
+        let _stamp = auth.into_stamp()
+        let evs = std.sync.Shared.with_mutex(state, { mut db => events_db(mut db, slug, since_id, limit)? })
+        if wait_secs > 0 && evs.is_empty() {
+            // short wait avoided in pure store; transport may poll
+            return evs
+        }
+        evs
+    }
+
+    fn claim_next(move auth: todo.store.VerifiedAuth, slug: str, req: todo.core.ClaimNextReq) -> Option<todo.core.ClaimedCard> fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => claim_next_db(mut db, stamp, slug, req)? })
+    }
+
+    fn claim_card(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.ClaimReq) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => claim_card_db(mut db, stamp, id, req)? })
+    }
+
+    fn renew_claim(move auth: todo.store.VerifiedAuth, id: u64, ttl_secs: u64) -> todo.core.ClaimReceipt fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.Validation, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => renew_claim_db(mut db, stamp, id, ttl_secs)? })
+    }
+
+    fn release_claim(move auth: todo.store.VerifiedAuth, id: u64) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => release_claim_db(mut db, stamp, id)? })
+    }
+
+    fn handoff_to_human(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.HandoffReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => handoff_db(mut db, stamp, id, req)? })
+    }
+
+    fn approve_card(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.ApproveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.Validation, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => approve_db(mut db, stamp, id, req)? })
+    }
+
+    fn ensure_board(move auth: todo.store.VerifiedAuth, spec: todo.core.BoardSpec) -> todo.core.Board fails { todo.core.PolicyDenied, todo.core.Validation, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => ensure_board_db(mut db, stamp, spec)? })
+    }
+
+    fn upsert_by_key(move auth: todo.store.VerifiedAuth, slug: str, key: str, draft: todo.core.CardDraft, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => upsert_db(mut db, stamp, slug, key, draft, idem)? })
+    }
+
+    fn upsert_outreach(move auth: todo.store.VerifiedAuth, slug: str, key: str, move card: todo.core.AuditedCard, idem: Option<str>) -> todo.core.UpsertOutcome fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.GateRejected, todo.core.Conflict, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        let draft = card.into_draft()
+        // AuditedCard already passed the gate; same persistence path as upsert_by_key.
+        std.sync.Shared.with_mutex(state, { mut db => upsert_db(mut db, stamp, slug, key, draft, idem)? })
+    }
+
+    fn patch_card(move auth: todo.store.VerifiedAuth, id: u64, patch: todo.core.CardPatch) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.GateRejected, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => patch_db(mut db, stamp, id, patch)? })
+    }
+
+    fn move_card(move auth: todo.store.VerifiedAuth, id: u64, dest: todo.core.MoveReq) -> todo.core.Card fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.LeaseHeld, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => move_db(mut db, stamp, id, dest)? })
+    }
+
+    fn set_dep(move auth: todo.store.VerifiedAuth, card_id: u64, blocked_by: u64, remove: bool) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.CycleDetected, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => set_dep_db(mut db, stamp, card_id, blocked_by, remove)? })
+    }
+
+    fn delete_card(move auth: todo.store.VerifiedAuth, id: u64, purge: bool, reason: str) -> () fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.LeaseHeld, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => delete_db(mut db, stamp, id, purge, reason)? })
+    }
+
+    fn add_comment(move auth: todo.store.VerifiedAuth, id: u64, req: todo.core.CommentReq) -> todo.core.Comment fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Validation, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => add_comment_db(mut db, stamp, id, req)? })
+    }
+
+    fn tidy_board(move auth: todo.store.VerifiedAuth, slug: str, older_than_secs: u64) -> todo.core.TidyReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.BurstExceeded, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => tidy_db(mut db, stamp, slug, older_than_secs)? })
+    }
+
+    fn undo_event(move auth: todo.store.VerifiedAuth, event_id: u64) -> todo.core.UndoReport fails { todo.core.NotFound, todo.core.PolicyDenied, todo.core.Conflict, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => undo_event_db(mut db, stamp, event_id)? })
+    }
+
+    fn rollback_actor(move auth: todo.store.VerifiedAuth, target_actor: str, since_iso: str, dry_run: bool) -> todo.core.RollbackReport fails { todo.core.PolicyDenied, todo.core.StoreError } {
+        let stamp = auth.into_stamp()
+        std.sync.Shared.with_mutex(state, { mut db => rollback_actor_db(mut db, stamp, target_actor, since_iso, dry_run)? })
+    }
+}

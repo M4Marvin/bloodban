@@ -1,0 +1,430 @@
+namespace todo.app
+
+@derive(std.Json)
+pub struct McpUpsertArgs {
+    pub board: str
+    pub external_key: str
+    pub title: str
+    pub column: Option<str> = .None
+    pub rank: Option<f64> = .None
+    pub body_md: str = ""
+    pub steps: Vec<todo.core.Step> = []
+    pub tags: Vec<todo.core.Tag> = []
+    pub meta: Option<std.json.Value> = .None
+    pub due_at: Option<str> = .None
+    pub starred: bool = false
+    pub assignee_kind: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+    pub expect_version: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct McpListArgs {
+    pub board: str
+    pub column: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub q: Option<str> = .None
+    pub unclaimed_only: bool = false
+    pub needs_human: bool = false
+    pub include_done: bool = false
+    pub full: bool = false
+}
+
+@derive(std.Json)
+pub struct McpPatchArgs {
+    pub id: u64
+    pub expect_version: u64
+    pub reason: str = ""
+    pub idempotency_key: Option<str> = .None
+    pub title: Option<str> = .None
+    pub body_md: Option<str> = .None
+    pub steps: Option<Vec<todo.core.Step>> = .None
+    pub tags: Option<Vec<todo.core.Tag>> = .None
+    pub meta: Option<std.json.Value> = .None
+    pub due_at: Option<str> = .None
+    pub clear_due: bool = false
+    pub starred: Option<bool> = .None
+    pub rank: Option<f64> = .None
+    pub assignee_kind: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct McpNextArgs {
+    pub board: str
+    pub column: Option<str> = .None
+    pub ttl_secs: u64 = 600
+    pub auto_start: bool = true
+}
+
+@derive(std.Json)
+pub struct McpMoveArgs {
+    pub id: u64
+    pub column: str
+    pub expect_version: u64
+    pub reason: str = ""
+    pub rank: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct McpClaimArgs {
+    pub id: u64
+    pub action: str
+    pub ttl_secs: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct McpHandoffArgs {
+    pub id: u64
+    pub expect_version: u64
+    pub ask: str
+    pub kind: Option<str> = .None
+    pub options: Vec<str> = []
+    pub artifacts: Vec<str> = []
+    pub to_column: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct McpEventsArgs {
+    pub board: str
+    pub since_id: u64
+    pub limit: u64 = 50
+    pub wait_secs: u64 = 0
+}
+
+@derive(std.Json)
+pub struct McpGetArgs {
+    pub id: u64
+}
+
+@derive(std.Json)
+pub struct McpToolOut {
+    pub text: str
+    pub is_error: bool
+}
+
+pub fn mcp_decode<T: std.Json>(s: str) -> Option<T> {
+    try {
+        .Some(std.json.decode<T>(s)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn mcp_tool_result(resp: todo.core.RpcResp) -> McpToolOut {
+    if resp.ok {
+        McpToolOut { text: resp.payload_json.clone(), is_error: false }
+    } else {
+        match resp.error {
+            .Some(env) => McpToolOut { text: std.json.encode(env.clone()), is_error: true }
+            .None => McpToolOut { text: "{\"code\":\"Internal\",\"message\":\"unknown error\"}", is_error: true }
+        }
+    }
+}
+
+pub fn mcp_call_tool(ctx: Ctx, name: str, args_json: str) -> McpToolOut needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if name == "board_list" {
+        return mcp_tool_result(exec(ctx, .ListBoards))
+    }
+    if name == "card_list" {
+        let a = mcp_decode<McpListArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_list", is_error: true }
+        let cq = todo.core.CardQuery {
+            column: a.column
+            tag: a.tag
+            q: a.q
+            unclaimed_only: a.unclaimed_only
+            needs_human: a.needs_human
+            include_done: a.include_done
+            full: a.full
+        }
+        return mcp_tool_result(exec(ctx, .BoardCards { slug: a.board, q: cq }))
+    }
+    if name == "card_get" {
+        let a = mcp_decode<McpGetArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_get", is_error: true }
+        return mcp_tool_result(exec(ctx, .GetCard { id: a.id }))
+    }
+    if name == "card_next_claim" {
+        let a = mcp_decode<McpNextArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_next_claim", is_error: true }
+        let req = todo.core.ClaimNextReq { column: a.column, ttl_secs: a.ttl_secs, run_id: ctx.run_id.clone(), auto_start: a.auto_start }
+        return mcp_tool_result(exec(ctx, .ClaimNext { board: a.board, req }))
+    }
+    if name == "card_upsert" {
+        let a = mcp_decode<McpUpsertArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_upsert", is_error: true }
+        let meta_json = match a.meta {
+            .Some(v) => std.json.Value.encode(v)
+            .None => "{}"
+        }
+        let draft = todo.core.CardDraft {
+            title: a.title
+            column: a.column
+            rank: a.rank
+            body_md: a.body_md
+            steps: a.steps
+            tags: a.tags
+            meta_json
+            due_at: a.due_at
+            starred: a.starred
+            assignee_kind: todo.core.parse_assignee(a.assignee_kind ?? "any")
+            expect_version: a.expect_version
+        }
+        return mcp_tool_result(exec(ctx, .UpsertByKey { slug: a.board, key: a.external_key, draft, idem: a.idempotency_key }))
+    }
+    if name == "card_patch" {
+        let a = mcp_decode<McpPatchArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_patch", is_error: true }
+        let due: todo.core.PatchOpt<str> = if a.clear_due { .Clear }
+            else if a.due_at is .Some(v) { .Set { value: v } }
+            else { .Keep }
+        let meta_json: Option<str> = match a.meta {
+            .Some(v) => Option.Some(std.json.Value.encode(v))
+            .None => Option.None
+        }
+        let ak: Option<todo.core.AssigneeKind> = match a.assignee_kind {
+            .Some(k) => Option.Some(todo.core.parse_assignee(k))
+            .None => Option.None
+        }
+        let patch = todo.core.CardPatch {
+            expect_version: .Some(a.expect_version)
+            idempotency_key: a.idempotency_key
+            reason: a.reason
+            title: a.title
+            body_md: a.body_md
+            steps: a.steps
+            tags: a.tags
+            meta_json
+            starred: a.starred
+            due_at: due
+            rank: a.rank
+            assignee_kind: ak
+        }
+        return mcp_tool_result(exec(ctx, .PatchCard { id: a.id, patch }))
+    }
+    if name == "card_move" {
+        let a = mcp_decode<McpMoveArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_move", is_error: true }
+        let dest = todo.core.MoveReq { column: a.column, rank: a.rank, expect_version: .Some(a.expect_version), reason: a.reason, idempotency_key: .None }
+        return mcp_tool_result(exec(ctx, .MoveCard { id: a.id, dest }))
+    }
+    if name == "card_claim_ctl" {
+        let a = mcp_decode<McpClaimArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_claim_ctl", is_error: true }
+        if a.action == "claim" {
+            let req = todo.core.ClaimReq { ttl_secs: a.ttl_secs ?? 600, run_id: ctx.run_id.clone() }
+            return mcp_tool_result(exec(ctx, .ClaimCard { id: a.id, req }))
+        }
+        if a.action == "renew" {
+            return mcp_tool_result(exec(ctx, .RenewClaim { id: a.id, ttl_secs: a.ttl_secs ?? 600 }))
+        }
+        if a.action == "release" {
+            return mcp_tool_result(exec(ctx, .ReleaseClaim { id: a.id }))
+        }
+        return McpToolOut { text: "action must be claim|renew|release", is_error: true }
+    }
+    if name == "card_handoff" {
+        let a = mcp_decode<McpHandoffArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for card_handoff", is_error: true }
+        let req = todo.core.HandoffReq {
+            expect_version: .Some(a.expect_version)
+            ask: a.ask
+            kind: a.kind ?? "decision"
+            options: a.options
+            artifacts: a.artifacts
+            to_column: a.to_column
+        }
+        return mcp_tool_result(exec(ctx, .Handoff { id: a.id, req }))
+    }
+    if name == "events_poll" {
+        let a = mcp_decode<McpEventsArgs>(args_json) ?? return McpToolOut { text: "invalid arguments for events_poll", is_error: true }
+        let wait = if a.wait_secs > 30 { 30 } else { a.wait_secs }
+        return mcp_tool_result(exec(ctx, .EventsSince { slug: a.board, since_id: a.since_id, limit: a.limit, wait_secs: wait }))
+    }
+    McpToolOut { text: "unknown tool '${name}'", is_error: true }
+}
+
+pub const MCP_TOOLS_JSON: str = "{\"tools\":[{\"name\":\"board_list\",\"description\":\"List permitted boards with columns and counts\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"card_list\",\"description\":\"List compact card summaries on a board\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"column\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"},\"unclaimed_only\":{\"type\":\"boolean\"},\"needs_human\":{\"type\":\"boolean\"},\"include_done\":{\"type\":\"boolean\"},\"full\":{\"type\":\"boolean\"}},\"required\":[\"board\"]}},{\"name\":\"card_get\",\"description\":\"Get full card detail\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"card_next_claim\",\"description\":\"Atomically claim the next actionable unblocked card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"column\":{\"type\":\"string\"},\"ttl_secs\":{\"type\":\"integer\"},\"auto_start\":{\"type\":\"boolean\"}},\"required\":[\"board\"]}},{\"name\":\"card_upsert\",\"description\":\"Idempotent create/update by external key\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"external_key\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"column\":{\"type\":\"string\"},\"rank\":{\"type\":\"number\"},\"body_md\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\"},\"tags\":{\"type\":\"array\"},\"meta\":{\"type\":\"object\"},\"due_at\":{\"type\":\"string\"},\"starred\":{\"type\":\"boolean\"},\"assignee_kind\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"},\"expect_version\":{\"type\":\"integer\"}},\"required\":[\"board\",\"external_key\",\"title\"]}},{\"name\":\"card_patch\",\"description\":\"Strict partial update; expect_version required\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"expect_version\":{\"type\":\"integer\"},\"reason\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"body_md\":{\"type\":\"string\"},\"states\":{\"type\":\"array\"},\"due_at\":{\"type\":\"string\"},\"clear_due\":{\"type\":\"boolean\"},\"starred\":{\"type\":\"boolean\"},\"rank\":{\"type\":\"number\"}},\"required\":[\"id\",\"expect_version\"]}},{\"name\":\"card_move\",\"description\":\"Move card between columns with OCC\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"column\":{\"type\":\"string\"},\"expect_version\":{\"type\":\"integer\"},\"reason\":{\"type\":\"string\"},\"rank\":{\"type\":\"number\"}},\"required\":[\"id\",\"column\",\"expect_version\"]}},{\"name\":\"card_claim_ctl\",\"description\":\"Claim, renew or release a lease\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"ttl_secs\":{\"type\":\"integer\"}},\"required\":[\"id\",\"action\"]}},{\"name\":\"card_handoff\",\"description\":\"Escalate card to human inbox\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"expect_version\":{\"type\":\"integer\"},\"ask\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"options\":{\"type\":\"array\"},\"artifacts\":{\"type\":\"array\"},\"to_column\":{\"type\":\"string\"}},\"required\":[\"id\",\"expect_version\",\"ask\"]}},{\"name\":\"events_poll\",\"description\":\"Incremental board events since id\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"since_id\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"wait_secs\":{\"type\":\"integer\"}},\"required\":[\"board\",\"since_id\"]}}]}"
+
+pub const MCP_RESOURCES_JSON: str = "{\"resources\":[{\"uri\":\"todo://inbox\",\"name\":\"Human inbox\",\"mimeType\":\"application/json\"},{\"uri\":\"todo://board/morning-plate/compact\",\"name\":\"Morning Plate compact\",\"mimeType\":\"application/json\"},{\"uri\":\"todo://card/1\",\"name\":\"Card detail\",\"mimeType\":\"application/json\"}]}"
+
+pub fn mcp_send(id_json: str, result_json: str) -> () needs { std.sys.Stdio } {
+    write_stdout("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}\n")
+}
+
+pub fn mcp_send_error(id_json: str, code: i64, message: str) -> () needs { std.sys.Stdio } {
+    write_stdout("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}\n")
+}
+
+pub fn mcp_handle_request(ctx: Ctx, req_json: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(req_json.clone())?)
+    } catch {
+        _ => Option.None
+    }
+    let req = match parsed {
+        .Some(v) => v
+        .None => {
+            mcp_send_error("null", -32700, "Parse error")
+            return
+        }
+    }
+    let id_val = req.get_view("id")
+    let id_json: str = match id_val {
+        .Some(v) => std.json.Value.encode(v.clone())
+        .None => ""
+    }
+    let is_notification = id_json.is_empty()
+    let method: str = match req.get_view("method") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if method == "initialize" {
+        if is_notification { return }
+        mcp_send(id_json, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"todo\",\"version\":\"0.1.0\"}}")
+        return
+    }
+    if method == "ping" {
+        if is_notification { return }
+        mcp_send(id_json, "{}")
+        return
+    }
+    if method.starts_with("notifications/") {
+        return
+    }
+    if method == "tools/list" {
+        if is_notification { return }
+        mcp_send(id_json, MCP_TOOLS_JSON)
+        return
+    }
+    if method == "resources/list" {
+        if is_notification { return }
+        mcp_send(id_json, MCP_RESOURCES_JSON)
+        return
+    }
+    if method == "resources/read" {
+        if is_notification { return }
+        let params = req.get_view("params")
+        let uri: str = match params {
+            .Some(p) => match p.get_view("uri") { .Some(u) => u.as_str() ?? "", .None => "" }
+            .None => ""
+        }
+        let resp: todo.core.RpcResp = if uri == "todo://inbox" {
+            exec(ctx, .HumanInbox { since_iso: .None })
+        } else if uri.starts_with("todo://board/") && uri.ends_with("/compact") {
+            let start: u64 = 13
+            let end: u64 = uri.len() - 8
+            if end <= start {
+                mcp_send_error(id_json, -32602, "invalid board uri")
+                return
+            }
+            let slug = uri[start..end].clone()
+            exec(ctx, .BoardCards { slug, q: todo.core.CardQuery {} })
+        } else if uri.starts_with("todo://card/") {
+            if uri.len() <= 12 {
+                mcp_send_error(id_json, -32602, "invalid card uri")
+                return
+            }
+            let raw: str = uri[12..uri.len()].clone()
+            match parse_u64_opt(raw) {
+                .Some(id) => exec(ctx, .GetCard { id })
+                .None => {
+                    mcp_send_error(id_json, -32602, "invalid card uri")
+                    return
+                }
+            }
+        } else {
+            mcp_send_error(id_json, -32602, "unknown resource uri")
+            return
+        }
+        let out = mcp_tool_result(resp)
+        let content = "{\"contents\":[{\"uri\":${std.json.encode(uri)},\"mimeType\":\"application/json\",\"text\":${std.json.encode(out.text)}}]}"
+        mcp_send(id_json, content)
+        return
+    }
+    if method == "tools/call" {
+        if is_notification { return }
+        let params = req.get_view("params")
+        let name: str = match params {
+            .Some(p) => match p.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+            .None => ""
+        }
+        let args_json: str = match params {
+            .Some(p) => match p.get_view("arguments") {
+                .Some(a) => std.json.Value.encode(a.clone())
+                .None => "{}"
+            }
+            .None => "{}"
+        }
+        let out = mcp_call_tool(ctx, name, args_json)
+        let encoded_text = std.json.encode(out.text)
+        let err_suffix: str = if out.is_error { ",\"isError\":true" } else { "" }
+        mcp_send(id_json, "{\"content\":[{\"type\":\"text\",\"text\":${encoded_text}}]${err_suffix}}")
+        return
+    }
+    if is_notification { return }
+    mcp_send_error(id_json, -32601, "Method not found: ${method}")
+}
+
+pub fn cmd_mcp(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, http.Client } {
+    if ctx.token is .None {
+        std.sys.Stdio.eprintln("error [AuthFailed]: todo mcp requires an explicit agent token (TODO_TOKEN_FILE or TODO_TOKEN)")
+        return 2
+    }
+    let who = exec(ctx, .WhoAmI)
+    if !who.ok {
+        if who.error is .Some(env) {
+            std.sys.Stdio.eprintln("error [${todo.core.error_code_slug(env.code)}]: ${env.message}")
+            return todo.core.exit_code_for(env.code)
+        }
+        return 2
+    }
+    let stamp = match decode_payload<todo.core.AuthStamp>(who) {
+        .Some(s) => s
+        .None => return 2
+    }
+    if !stamp.is_agent && !ctx.p.has("--allow-human-mcp") {
+        std.sys.Stdio.eprintln("error [AuthFailed]: todo mcp requires an agent token")
+        return 2
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read stdin")
+                return 1
+            }
+        }
+        if n == 0 {
+            break
+        }
+        loop {
+            let view = buf.view_of()
+            let nl_idx: u64 = view.len()
+            let j: u64 = 0
+            while j < view.len() {
+                if view[j] == '\n' {
+                    nl_idx = j
+                    break
+                }
+                j += 1
+            }
+            if nl_idx == view.len() { break }
+            let line = try {
+                std.text.from_utf8_slice(view[0..nl_idx])?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid UTF-8 on stdin")
+                    return 1
+                }
+            }
+            let rest: Vec<u8> = []
+            let k: u64 = nl_idx + 1
+            while k < view.len() {
+                rest.push(view[k])
+                k += 1
+            }
+            buf.clear()
+            buf.push_bytes(rest)
+            let t = line.trim()
+            if !t.is_empty() {
+                mcp_handle_request(ctx, t.clone())
+            }
+        }
+    }
+    0
+}

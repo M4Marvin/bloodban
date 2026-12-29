@@ -1,0 +1,3116 @@
+/// Native unit tests: Markdown/XSS rendering, JSON DTOs + partial PATCH, reducer flows.
+namespace todo.web_tests
+
+priv fn host_str(h: web.HostCmd) -> str {
+    std.text.from_utf8_lossy(h.payload.view_of())
+}
+
+priv fn fetch_cmds(cmds: web.Cmds<todo.web.Msg>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_FETCH_EX { out.push(i) }
+    }
+    out
+}
+
+priv fn count_delete_fetches(cmds: web.Cmds<todo.web.Msg>) -> u64 {
+    let n = 0u64
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_FETCH_EX && host_str(cmds.host[i]).starts_with("DELETE\n") { n += 1u64 }
+    }
+    n
+}
+
+priv fn key(key_name: str, mods: u32, in_editable: bool) -> web.KeyEvent {
+    web.KeyEvent {
+        key: key_name.clone()
+        code: ""
+        mods
+        repeat: false
+        composing: false
+        in_editable
+        in_control: false
+    }
+}
+
+priv fn fit(status: u32, id: u32, body: str) -> web.HostEvent {
+    web.HostEvent.FetchOk(id, web.FetchReply { status, body: body.clone() })
+}
+
+priv fn dlg(s: todo.web.State) -> todo.web.DialogState {
+    match s.dialog {
+        .Some(d) => d.clone()
+        .None => todo.web.DialogState.new(0u64)
+    }
+}
+
+priv fn card_of(d: todo.web.DialogState) -> todo.web.CardDetail {
+    match d.card {
+        .Some(c) => c.clone()
+        .None => todo.web.CardDetail { card: todo.web.Card {} }
+    }
+}
+
+priv fn modal_new_card(s: todo.web.State) -> todo.web.NewCardForm {
+    match s.modal {
+        .Some(.NewCard(f)) => f.clone()
+        .Some(_) => todo.web.NewCardForm.new()
+        .None => todo.web.NewCardForm.new()
+    }
+}
+
+priv fn human_prompt_of(c: todo.web.Card) -> todo.web.HandoffPrompt {
+    match c.human_prompt {
+        .Some(p) => p.clone()
+        .None => todo.web.HandoffPrompt {}
+    }
+}
+
+priv fn claim_of(c: todo.web.CardSummary) -> todo.web.ClaimInfo {
+    match c.claim {
+        .Some(x) => x.clone()
+        .None => todo.web.ClaimInfo {}
+    }
+}
+
+// ── md_view ──────────────────────────────────────────────────────────────────
+
+test "md_view escapes html and rejects unsafe links" {
+    let md = "Hello <script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n[bad](javascript:alert(1)) [vb](vbscript:x) [data](data:text/html,x) [good](https://example.com/a?b=1)"
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw_md(mut v, md)
+    let html = v.render_html(.Static)
+
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+    assert !html.contains("<img")
+    assert html.contains("&lt;img")
+    assert !html.contains("href=\"javascript")
+    assert !html.contains("href=\"vbscript")
+    assert !html.contains("href=\"data")
+    assert std.text.count(html, "<a ") == 1u64
+    assert html.contains("href=\"https://example.com/a?b=1\"")
+    assert html.contains("target=\"_blank\"")
+    assert html.contains("rel=\"noopener noreferrer\"")
+}
+
+test "md_view renders fenced code blocks with unicode char count and Copy button" {
+    let code = "let café = 1"
+    assert todo.web.char_count(code) == 12u64
+    let md = "# Notes\n\nIntro **bold** and `inline`.\n\n- one\n- two\n\n```js\n${code}\n```\n\nDone."
+    let blocks = todo.web.extract_code_blocks(md)
+    assert blocks.len() == 1u64
+    assert blocks[0].lang == "js"
+    assert blocks[0].code == code
+    assert todo.web.char_count(blocks[0].code) == 12u64
+
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw_md(mut v, md)
+    let html = v.render_html(.Static)
+    assert html.contains("<div class=\"code-block\">")
+    assert html.contains("<span class=\"code-block__lang\">js</span>")
+    assert html.contains("<span class=\"code-block__count\">12 chars</span>")
+    assert html.contains("<button type=\"button\" class=\"code-block__copy\">Copy</button>")
+    assert html.contains("<h1 class=\"md-h\">Notes</h1>")
+    assert html.contains("<strong class=\"md-strong\">bold</strong>")
+    assert html.contains("<code class=\"md-code\">inline</code>")
+    assert html.contains("<li class=\"md-li\">one</li>")
+}
+
+test "md_view skips checklist bullets when asked" {
+    let md = "- [ ] todo item\n- [x] done item\n- real item"
+    let plain = todo.web.parse_md_options(md, true)
+    let all = todo.web.parse_md_options(md, false)
+    assert all.len() == 1u64
+    assert plain.len() == 1u64
+    match plain[0] {
+        .Bullets { items } => {
+            assert items.len() == 1u64
+            assert items[0] == "real item"
+        }
+        _ => assert false
+    }
+}
+
+// ── dto ──────────────────────────────────────────────────────────────────────
+
+priv fn sample_card() -> todo.web.Card {
+    todo.web.Card {
+        id: 42u64
+        board_id: 1u64
+        column_id: 2u64
+        external_key: .Some("D-007")
+        title: "Call Ada"
+        body_md: "Body text"
+        steps: [todo.web.Step { id: "s1", text: "first", done: true }]
+        tags: [todo.web.Tag { name: "outreach", color: "blue" }]
+        meta_json: "{\"job_url\":\"https://jobs.example/1\"}"
+        starred: true
+        due_at: .Some("2026-12-31")
+        rank: 1.5
+        version: 7u64
+        needs_human: true
+        human_prompt: .Some(todo.web.HandoffPrompt { ask: "Pick one", kind: "decision", options: ["Alpha", "Beta"], artifacts: ["a.md"] })
+    }
+}
+
+test "dto decodes BoardSnapshot, CardDetail and InboxBriefing" {
+    let card = sample_card()
+    let det = todo.web.CardDetail { card, board_slug: "dev", column_slug: "waiting_human", column_kind: .WaitingHuman, comments: [todo.web.Comment { id: 1u64, card_id: 42u64, actor: "agent:x", kind: .Handoff, body_md: "please" }] }
+    let json = std.json.encode(det)
+    let back = std.json.decode<todo.web.CardDetail>(json) ?? todo.web.CardDetail { card: todo.web.Card {} }
+    assert back.card.id == 42u64
+    assert back.card.title == "Call Ada"
+    assert back.card.steps.len() == 1u64
+    assert back.card.steps[0].done
+    assert human_prompt_of(back.card).ask == "Pick one"
+    assert human_prompt_of(back.card).options.len() == 2u64
+    assert back.column_kind == .WaitingHuman
+    assert back.comments.len() == 1u64
+    assert back.comments[0].kind == .Handoff
+
+    let snap_json = r#"{"board":{"id":1,"slug":"dev","title":"Dev","policy":"Outreach"},"columns":[{"id":2,"board_id":1,"slug":"active","title":"Today","kind":"Active","is_default":true}],"cards":[{"id":42,"board_slug":"dev","column_slug":"active","column_kind":"Active","title":"Call Ada","starred":true,"needs_human":true,"steps_done":1,"steps_total":2,"claim":{"actor":"agent:x","expires_unix":99}}]}"#
+    let snap = std.json.decode<todo.web.BoardSnapshot>(snap_json) ?? todo.web.BoardSnapshot { board: todo.web.Board {} }
+    assert snap.board.slug == "dev"
+    assert snap.board.policy == .Outreach
+    assert snap.columns.len() == 1u64
+    assert snap.columns[0].is_default
+    assert snap.cards.len() == 1u64
+    assert claim_of(snap.cards[0]).actor == "agent:x"
+
+    let inbox_json = r#"{"needs_human":[{"id":42,"title":"Call Ada","needs_human":true}],"morning_plate":[{"id":43,"title":"Slot 1","rank":1.0}],"agent_digest":[{"actor":"agent:x","moved":2,"handoffs":1,"patches":3,"conflicts":0,"burst_trips":0}]}"#
+    let inbox = std.json.decode<todo.web.InboxBriefing>(inbox_json) ?? todo.web.InboxBriefing {}
+    assert inbox.needs_human.len() == 1u64
+    assert inbox.morning_plate.len() == 1u64
+    assert inbox.morning_plate[0].title == "Slot 1"
+    assert inbox.agent_digest.len() == 1u64
+    assert inbox.agent_digest[0].moved == 2u64
+}
+
+test "dto extracts meta links safely" {
+    let links = todo.web.extract_meta_links("{\"job_url\":\"https://jobs.example/1\",\"contact_url\":\"mailto:ada@example.com\",\"resume_url\":\"\",\"proof_url\":\"https://proof.example/p\"}")
+    assert links.len() == 3u64
+    assert links[0].key == "job_url"
+    assert links[0].label == "Role"
+    assert links[0].url == "https://jobs.example/1"
+    assert links[1].key == "contact_url"
+    assert links[1].label == "Contact"
+    assert links[2].key == "proof_url"
+    assert links[2].label == "Proof"
+
+    assert todo.web.extract_meta_links("not json at all").len() == 0u64
+    assert todo.web.extract_meta_links("").len() == 0u64
+    assert todo.web.extract_meta_links("{\"job_url\":123}").len() == 0u64
+
+    let unsafe = todo.web.extract_meta_links("{\"job_url\":\"javascript:alert(1)\",\"contact_url\":\"vbscript:x\",\"proof_url\":\"data:text/html,x\",\"resume_url\":\"https://safe.example/r\"}")
+    assert unsafe.len() == 1u64
+    assert unsafe[0].key == "resume_url"
+    assert unsafe[0].url == "https://safe.example/r"
+}
+
+test "dto partial PATCH builder emits only the fields asked for" {
+    let steps: Vec<todo.web.Step> = [todo.web.Step { id: "s1", text: "one", done: true }]
+    let body = todo.web.patch_steps(steps)
+    assert body == "{\"steps\":[{\"id\":\"s1\",\"text\":\"one\",\"done\":true}]}"
+    assert !body.contains("body_md")
+    assert !body.contains("due_at")
+    assert !body.contains("title")
+
+    let star = todo.web.patch_starred(false)
+    assert star == "{\"starred\":false}"
+    assert !star.contains("body_md")
+
+    let title_only = todo.web.patch_edits(.Some("New"), .None, .None, .None)
+    assert title_only == "{\"title\":\"New\"}"
+    let due_clear = todo.web.patch_edits(.None, .None, .Some(.None), .None)
+    assert due_clear == "{\"due_at\":\"Clear\"}"
+    let both = todo.web.patch_edits(.None, .Some("body"), .Some(.Some("2026-01-02")), .Some(7u64))
+    assert both == "{\"body_md\":\"body\",\"due_at\":{\"Set\":{\"value\":\"2026-01-02\"}},\"expect_version\":7}"
+
+    let due_set = todo.web.patch_due(.Some("2026-01-02"))
+    assert due_set == "{\"due_at\":{\"Set\":{\"value\":\"2026-01-02\"}}}"
+    let due_cleared = todo.web.patch_due(.None)
+    assert due_cleared == "{\"due_at\":\"Clear\"}"
+    let quoted_due = todo.web.patch_due(.Some("a\"b"))
+    assert quoted_due == "{\"due_at\":{\"Set\":{\"value\":\"a\\\"b\"}}}"
+
+    let quoted = todo.web.json_quote("a\"b")
+    assert quoted.len() == 6u64
+    assert quoted == "\"a\\\"b\""
+}
+
+// ── reducer ──────────────────────────────────────────────────────────────────
+
+test "boot issues auth me, storage get, keydown subscribe and clock" {
+    let s = todo.web.State.new()
+    assert s.auth == .Checking
+    assert s.route == .Inbox
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut cmds)
+    assert cmds.host.len() == 9u64
+    assert cmds.host[0].kind == web.CMD_FETCH_EX
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("GET\n/api/auth/me\n")
+    assert cmds.host[1].kind == web.CMD_STORAGE_GET
+    assert host_str(cmds.host[1]) == "sidebar_collapsed"
+    assert cmds.host[2].kind == web.CMD_SUBSCRIBE
+    assert host_str(cmds.host[2]) == "keydown"
+    assert cmds.host[3].kind == web.CMD_CLOCK
+    assert cmds.host[4].kind == web.CMD_LOCATION
+    assert cmds.host[5].kind == web.CMD_SUBSCRIBE
+    assert host_str(cmds.host[5]) == "popstate"
+    assert cmds.host[6].kind == web.CMD_SUBSCRIBE
+    assert host_str(cmds.host[6]) == "visibility"
+    assert cmds.host[7].kind == web.CMD_STORAGE_GET
+    assert host_str(cmds.host[7]) == "theme"
+    assert cmds.host[8].kind == web.CMD_MATCH_MEDIA
+    assert host_str(cmds.host[8]) == "(prefers-color-scheme: dark)"
+}
+
+test "auth: 401 locks, human login 200 unlocks and loads, agent token 403 rejected" {
+    let s = todo.web.State.new()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut cmds)
+    let me_id = cmds.host[0].req_id
+    let env = r#"{"code":"AuthFailed","message":"missing session token","retryable":false,"hint":"","details_json":"{}"}"#
+
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, fit(401u32, me_id, env), mut c1)
+    assert s.auth == .Locked
+
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .LoginTokenInput, web.Event.text(web.EVENT_INPUT, "todo_tok_abc"), mut c2)
+    assert s.login_token == "todo_tok_abc"
+    todo.web.on(mut s, .LoginSubmit, web.Event.text(web.EVENT_SUBMIT, "token=todo_tok_abc"), mut c2)
+    assert c2.host.len() == 1u64
+    assert c2.host[0].kind == web.CMD_FETCH_EX
+    let p = host_str(c2.host[0])
+    assert p.starts_with("POST\n/api/auth/session\n")
+    assert p.contains("{\"token\":\"todo_tok_abc\"}")
+    let login_id = c2.host[0].req_id
+
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, fit(200u32, login_id, r#"{"actor_id":"human:marvin","is_human":true}"#), mut c3)
+    assert s.auth == .Authed
+    assert s.actor == "human:marvin"
+    assert s.login_token == ""
+    // Home loads inbox + boards, then arms the auto-refresh and clock timers.
+    assert c3.host.len() == 4u64
+    assert host_str(c3.host[0]).starts_with("GET\n/api/inbox\n")
+    assert host_str(c3.host[1]).starts_with("GET\n/api/boards\n")
+    assert c3.host[2].kind == web.CMD_TIMEOUT
+    assert c3.host[3].kind == web.CMD_TIMEOUT
+
+    // Agent token: 403 stays locked with a clear message.
+    let s2 = todo.web.State.new()
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s2, .LoginSubmit, web.Event.text(web.EVENT_SUBMIT, "token=agent_tok"), mut c4)
+    let id4 = c4.host[0].req_id
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s2, fit(403u32, id4, r#"{"code":"PolicyDenied","message":"browser session requires a human token","retryable":false,"hint":"","details_json":"{}"}"#), mut c5)
+    assert s2.auth == .Locked
+    assert s2.login_error.contains("agent")
+
+    // Bad token: 401 stays locked with the server message.
+    let s3 = todo.web.State.new()
+    let c6 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s3, .LoginSubmit, web.Event.text(web.EVENT_SUBMIT, "token=nope"), mut c6)
+    let id6 = c6.host[0].req_id
+    let c7 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s3, fit(401u32, id6, env), mut c7)
+    assert s3.auth == .Locked
+    assert s3.login_error.contains("missing session token")
+}
+
+priv fn open_card_state() -> todo.web.State {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenCard(42u64), web.Event.empty(), mut cmds)
+    let rid = cmds.host[0].req_id
+    let det = todo.web.CardDetail {
+        card: sample_card()
+        board_slug: "dev"
+        column_slug: "waiting_human"
+        column_kind: .WaitingHuman
+    }
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, rid, std.json.encode(det)), mut c2)
+    s
+}
+
+test "step toggle sends a partial PATCH that never mentions body_md or due_at" {
+    let s = open_card_state()
+    assert card_of(dlg(s)).card.version == 7u64
+
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let dirty = todo.web.on(mut s, .StepToggle(0u32), web.Event.empty(), mut cmds)
+    assert dirty
+    assert cmds.host.len() == 1u64
+    assert cmds.host[0].kind == web.CMD_FETCH_EX
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("PATCH\n/api/cards/42\n")
+    assert p.contains("{\"steps\":[{\"id\":\"s1\",\"text\":\"first\",\"done\":false}]}")
+    assert !p.contains("body_md")
+    assert !p.contains("due_at")
+    assert !p.contains("Body text")
+    assert !p.contains("expect_version")
+}
+
+test "dialog save sends only changed fields with expect_version" {
+    let s = open_card_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .EditStart, web.Event.empty(), mut cmds)
+    let d1 = dlg(s)
+    assert d1.editing
+    assert d1.edit_title == "Call Ada"
+    todo.web.on(mut s, .EditTitleInput, web.Event.text(web.EVENT_INPUT, "Call Ada Lovelace"), mut cmds)
+    todo.web.on(mut s, .DialogSave, web.Event.empty(), mut cmds)
+    let fetches = fetch_cmds(cmds)
+    assert fetches.len() == 1u64
+    let p = host_str(cmds.host[fetches[0]])
+    assert p.starts_with("PATCH\n/api/cards/42\n")
+    assert p.contains("{\"title\":\"Call Ada Lovelace\",\"expect_version\":7}")
+    assert !p.contains("body_md")
+    assert !p.contains("due_at")
+    assert !dlg(s).editing
+}
+
+test "409 Conflict shows a toast and queues a reload fetch" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .ToggleStar(42u64), web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("PATCH\n/api/cards/42\n")
+    assert p.contains("{\"starred\":true}")
+    assert !p.contains("body_md")
+    let rid = cmds.host[0].req_id
+
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let env = r#"{"code":"Conflict","message":"version mismatch","retryable":true,"hint":"","details_json":"{}"}"#
+    let dirty = todo.web.notify(mut s, fit(409u32, rid, env), mut c2)
+    assert dirty
+    if s.toast is .Some(t) {
+        assert t.kind == .Error
+        assert t.text.contains("Conflict")
+        assert t.text.contains("version mismatch")
+    } else {
+        assert false
+    }
+    let fetches = fetch_cmds(c2)
+    assert fetches.len() >= 2u64
+    assert host_str(c2.host[fetches[0]]).starts_with("GET\n/api/boards/dev/cards?")
+    // A toast timeout was queued so the banner clears on its own.
+    assert c2.host[0].kind == web.CMD_TIMEOUT
+}
+
+test "approve handoff sends the picked option and note" {
+    let s = open_card_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .ApprovePick(1u32), web.Event.empty(), mut cmds)
+    assert dlg(s).approve_choice == "Beta"
+    todo.web.on(mut s, .ApproveNoteInput, web.Event.text(web.EVENT_INPUT, "ship it"), mut cmds)
+    todo.web.on(mut s, .ApproveSubmit, web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("POST\n/api/cards/42/approve\n")
+    assert p.contains("\"note\":\"ship it\"")
+    assert p.contains("\"choice\":\"Beta\"")
+}
+
+test "undo event and 401 relock" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .UndoEvent(99u64), web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("POST\n/api/events/99/undo\n")
+    let rid = cmds.host[0].req_id
+
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let env = r#"{"code":"AuthFailed","message":"revoked","retryable":false,"hint":"","details_json":"{}"}"#
+    assert todo.web.notify(mut s, fit(401u32, rid, env), mut c2)
+    assert s.auth == .Locked
+    assert s.actor == ""
+}
+
+test "move actions post the column slug for done/not now/replied" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [
+            todo.web.Column { id: 2u64, board_id: 1u64, slug: "today", title: "Today", kind: .Active, is_default: true }
+            todo.web.Column { id: 3u64, board_id: 1u64, slug: "done", title: "Done", kind: .Done }
+            todo.web.Column { id: 4u64, board_id: 1u64, slug: "later", title: "Not Now", kind: .Parked }
+            todo.web.Column { id: 5u64, board_id: 1u64, slug: "replied", title: "Replied", kind: .Replied }
+        ]
+        cards: []
+    })
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .CardDone(42u64), web.Event.empty(), mut cmds)
+    let f1 = fetch_cmds(cmds)
+    assert f1.len() == 1u64
+    assert host_str(cmds.host[f1[0]]).starts_with("POST\n/api/cards/42/move\n")
+    assert host_str(cmds.host[f1[0]]).contains("\"column\":\"done\"")
+    todo.web.on(mut s, .CardNotNow(42u64), web.Event.empty(), mut cmds)
+    let f2 = fetch_cmds(cmds)
+    assert f2.len() == 2u64
+    assert host_str(cmds.host[f2[1]]).contains("\"column\":\"later\"")
+    todo.web.on(mut s, .CardReplied(42u64), web.Event.empty(), mut cmds)
+    let f3 = fetch_cmds(cmds)
+    assert f3.len() == 3u64
+    assert host_str(cmds.host[f3[2]]).contains("\"column\":\"replied\"")
+}
+
+test "PlateDone from Inbox resolves the card board columns without a snapshot" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Inbox
+    s.snapshot = .None
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 9u64, slug: "morning-plate", title: "Morning Plate", policy: .Outreach }
+        columns: [
+            todo.web.Column { id: 1u64, board_id: 9u64, slug: "today", title: "Today", kind: .Active, is_default: true }
+            todo.web.Column { id: 2u64, board_id: 9u64, slug: "plate-done", title: "Done", kind: .Done }
+        ]
+    }]
+    s.inbox = .Some(todo.web.InboxBriefing {
+        morning_plate: [todo.web.CardSummary { id: 77u64, board_slug: "morning-plate", column_slug: "today", title: "Slot 1" }]
+    })
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.on(mut s, .PlateDone(77u64), web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 2u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("POST\n/api/cards/77/move\n")
+    assert p.contains("\"column\":\"plate-done\"")
+}
+
+test "CopyBlock emits clipboard_write with the exact block bytes" {
+    let code = "hello \"world\"\n\tcafé"
+    let md = "before\n\n```sh\necho hi\n```\n\ntext\n\n```\n${code}\n```\n"
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenCard(7u64), web.Event.empty(), mut cmds)
+    let rid = cmds.host[0].req_id
+    let det = todo.web.CardDetail {
+        card: todo.web.Card { id: 7u64, title: "Blocks", body_md: md, version: 1u64 }
+        board_slug: "dev"
+        column_slug: "active"
+        column_kind: .Active
+    }
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, rid, std.json.encode(det)), mut c2)
+
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.on(mut s, .CopyBlock(1u32), web.Event.empty(), mut c3)
+    assert c3.host.len() == 1u64
+    assert c3.host[0].kind == web.CMD_CLIPBOARD_WRITE
+    assert host_str(c3.host[0]) == code
+    assert dlg(s).copied_block_idx == .Some(1u32)
+
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.on(mut s, .CopyBlock(0u32), web.Event.empty(), mut c4)
+    assert host_str(c4.host[0]) == "echo hi"
+    // Out-of-range index does nothing.
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    assert !todo.web.on(mut s, .CopyBlock(9u32), web.Event.empty(), mut c5)
+    assert c5.host.len() == 0u64
+}
+
+test "keyboard shortcuts respect editable fields, dialog and modals" {
+    let s = open_card_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut cmds)
+    let kid = cmds.host[2].req_id
+
+    // Typing in an input is ignored.
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let d1 = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("d", 0u32, true)), mut c1)
+    assert !d1
+    assert !dlg(s).editing
+
+    // `e` in the dialog starts editing.
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("e", 0u32, false)), mut c2)
+    assert dlg(s).editing
+
+    // `d` in the dialog moves the card to its Done column (none here -> toast, no crash).
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("d", 0u32, false)), mut c3)
+
+    // Escape closes the dialog.
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("Escape", 0u32, false)), mut c4)
+    assert s.dialog is .None
+
+    // Global `i` goes to the inbox and loads it.
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("i", 0u32, false)), mut c5)
+    assert s.route == .Inbox
+    assert c5.host.len() == 3u64
+    assert host_str(c5.host[0]).starts_with("GET\n/api/inbox\n")
+    assert c5.host[1].kind == web.CMD_PUSH_STATE
+    assert host_str(c5.host[1]) == "/inbox"
+    assert c5.host[2].kind == web.CMD_SET_TITLE
+
+    // A modal swallows shortcuts; Escape closes it.
+    todo.web.on(mut s, .OpenNewBoard, web.Event.empty(), mut cmds)
+    assert s.modal is .Some(_)
+    let c6 = web.Cmds.new<todo.web.Msg>()
+    assert !todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("i", 0u32, false)), mut c6)
+    assert s.route == .Inbox
+    let c7 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("Escape", 0u32, false)), mut c7)
+    assert s.modal is .None
+
+    // Digit jumps to the matching board.
+    todo.web.on(mut s, .OpenNewBoard, web.Event.empty(), mut cmds)
+    s.modal = .None
+    s.boards = [todo.web.BoardSummary { board: todo.web.Board { id: 11u64, slug: "dev", title: "Dev" } }]
+    let c8 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("1", 0u32, false)), mut c8)
+    assert s.route == .Board
+    assert s.active_board_slug == "dev"
+}
+
+test "P3 adversarial fixes: single edit-title id, b/l view modes, g star, purple/gold tags" {
+    // Edit mode renders exactly one #edit-title (no duplicate in the dialog header).
+    let se = open_card_state()
+    let ce = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut se, .EditStart, web.Event.empty(), mut ce)
+    assert dlg(se).editing
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw_dialog(se, dlg(se), mut v)
+    let html = v.render_html(.Static)
+    assert std.text.count(html, "id=\"edit-title\"") == 1u64
+    assert html.contains("id=\"dialog-title\"")
+
+    // b/l switch view mode at board/global level.
+    let sb = todo.web.State.new()
+    sb.auth = .Authed
+    sb.view_mode = .List
+    let cb = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut sb, mut cb)
+    let kb = cb.host[2].req_id
+    let k1 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sb, web.HostEvent.WindowKey(kb, key("b", 0u32, false)), mut k1)
+    assert sb.view_mode == .Kanban
+    sb.view_mode = .Kanban
+    let k2 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sb, web.HostEvent.WindowKey(kb, key("l", 0u32, false)), mut k2)
+    assert sb.view_mode == .List
+
+    // Plain g inside the dialog toggles Star.
+    let sg = open_card_state()
+    let cg = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut sg, mut cg)
+    let kg = cg.host[2].req_id
+    let before = card_of(dlg(sg)).card.starred
+    let k3 = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sg, web.HostEvent.WindowKey(kg, key("g", 0u32, false)), mut k3)
+    assert card_of(dlg(sg)).card.starred == !before
+    assert sg.star_rollback is .Some(_)
+
+    // Shift/uppercase shortcut variants behave identically (B, L, G).
+    let sb_s = todo.web.State.new()
+    sb_s.auth = .Authed
+    sb_s.view_mode = .List
+    let cb_s = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut sb_s, mut cb_s)
+    let kb_s = cb_s.host[2].req_id
+    let k1_s = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sb_s, web.HostEvent.WindowKey(kb_s, key("B", web.MOD_SHIFT, false)), mut k1_s)
+    assert sb_s.view_mode == .Kanban
+    let k2_s = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sb_s, web.HostEvent.WindowKey(kb_s, key("L", web.MOD_SHIFT, false)), mut k2_s)
+    assert sb_s.view_mode == .List
+
+    let sg_s = open_card_state()
+    let cg_s = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut sg_s, mut cg_s)
+    let kg_s = cg_s.host[2].req_id
+    let before_s = card_of(dlg(sg_s)).card.starred
+    let k3_s = web.Cmds.new<todo.web.Msg>()
+    assert todo.web.notify(mut sg_s, web.HostEvent.WindowKey(kg_s, key("G", web.MOD_SHIFT, false)), mut k3_s)
+    assert card_of(dlg(sg_s)).card.starred == !before_s
+
+    // purple/gold palette entries render colored tag classes.
+    let st = todo.web.State.new()
+    st.auth = .Authed
+    st.route = .Board
+    st.active_board_slug = "dev"
+    st.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "active", title: "Today", kind: .Active }]
+        cards: [
+            todo.web.CardSummary { id: 1u64, title: "One", column_slug: "active", column_kind: .Active, tags: [todo.web.Tag { name: "p", color: "purple" }] }
+            todo.web.CardSummary { id: 2u64, title: "Two", column_slug: "active", column_kind: .Active, tags: [todo.web.Tag { name: "g", color: "gold" }] }
+        ]
+    })
+    let vt = web.View.new<todo.web.Msg>()
+    todo.web.draw_board(st, mut vt)
+    let th = vt.render_html(.Static)
+    assert th.contains("tag tag--mauve")
+    assert th.contains("tag tag--yellow")
+}
+
+test "filters narrow the visible cards and collapse toggles columns" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [
+            todo.web.Column { id: 2u64, board_id: 1u64, slug: "active", title: "Today", kind: .Active }
+            todo.web.Column { id: 3u64, board_id: 1u64, slug: "done", title: "Done", kind: .Done }
+        ]
+        cards: [
+            todo.web.CardSummary { id: 1u64, title: "Starred outreach", column_slug: "active", column_kind: .Active, starred: true, tags: [todo.web.Tag { name: "outreach", color: "blue" }] }
+            todo.web.CardSummary { id: 2u64, title: "Needs review", column_slug: "active", column_kind: .Active, needs_human: true }
+            todo.web.CardSummary { id: 3u64, title: "Closed one", column_slug: "done", column_kind: .Done }
+        ]
+    })
+    assert todo.web.visible_cards(s).len() == 2u64
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .ToggleStarred, web.Event.empty(), mut cmds)
+    let vis = todo.web.visible_cards(s)
+    assert vis.len() == 1u64
+    todo.web.on(mut s, .ClearFilters, web.Event.empty(), mut cmds)
+    todo.web.on(mut s, .ToggleIncludeDone, web.Event.empty(), mut cmds)
+    assert todo.web.visible_cards(s).len() == 3u64
+    todo.web.on(mut s, .SearchInput, web.Event.text(web.EVENT_INPUT, "needs"), mut cmds)
+    assert todo.web.visible_cards(s).len() == 1u64
+
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .ToggleColumn(1u32), web.Event.empty(), mut c1)
+    assert todo.web.is_collapsed(s, "done")
+    assert !todo.web.is_collapsed(s, "active")
+    todo.web.on(mut s, .ToggleColumn(1u32), web.Event.empty(), mut c1)
+    assert !todo.web.is_collapsed(s, "done")
+}
+
+test "new card submit PUTs by key and new board posts an EnsureBoard body" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.now_ms = 1000.0
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenNewCard, web.Event.empty(), mut cmds)
+    assert s.modal is .Some(.NewCard(_))
+    assert modal_new_card(s).column == ""
+    todo.web.on(mut s, .NewCardTitleInput, web.Event.text(web.EVENT_INPUT, "Follow up"), mut cmds)
+    todo.web.on(mut s, .NewCardBodyInput, web.Event.text(web.EVENT_INPUT, "Draft body"), mut cmds)
+    todo.web.on(mut s, .NewCardSubmit, web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("PUT\n/api/boards/dev/cards/by-key/ui-1000-1\n")
+    assert p.contains("\"title\":\"Follow up\"")
+    assert p.contains("\"body_md\":\"Draft body\"")
+    assert s.modal is .None
+
+    let cmds2 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenNewBoard, web.Event.empty(), mut cmds2)
+    todo.web.on(mut s, .NewBoardSlugInput, web.Event.text(web.EVENT_INPUT, "outreach"), mut cmds2)
+    todo.web.on(mut s, .NewBoardTitleInput, web.Event.text(web.EVENT_INPUT, "Outreach"), mut cmds2)
+    todo.web.on(mut s, .NewBoardSubmit, web.Event.empty(), mut cmds2)
+    assert cmds2.host.len() == 1u64
+    assert host_str(cmds2.host[0]).starts_with("POST\n/api/boards\n")
+    assert host_str(cmds2.host[0]).contains("\"slug\":\"outreach\"")
+    assert host_str(cmds2.host[0]).contains("\"title\":\"Outreach\"")
+    let bp = host_str(cmds2.host[0])
+    assert bp.contains("\"columns\":[{\"slug\":\"backlog\"")
+    assert std.text.count(bp, "\"is_default\":true") == 1u64
+    assert std.text.count(bp, "\"is_default\":false") == 4u64
+}
+
+// ── placeholder views ────────────────────────────────────────────────────────
+
+test "shell renders lock screen and authed inbox without raw html" {
+    let s = todo.web.State.new()
+    s.auth = .Locked
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("data-shell=\"todo\"")
+    assert html.contains("class=\"lock\"")
+    assert html.contains("Unlock")
+    assert html.contains("type=\"password\"")
+
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.actor = "human:marvin"
+    s2.inbox = .Some(todo.web.InboxBriefing {
+        needs_human: [todo.web.CardSummary { id: 42u64, title: "Call Ada <b>", needs_human: true }]
+        morning_plate: [todo.web.CardSummary { id: 43u64, title: "Slot 1", rank: 1.0 }]
+        agent_digest: [todo.web.InboxDigestItem { actor: "agent:x", moved: 2u64, handoffs: 1u64, patches: 3u64 }]
+    })
+    let v2 = web.View.new<todo.web.Msg>()
+    todo.web.draw(s2, mut v2)
+    let html2 = v2.render_html(.Static)
+    assert html2.contains("Needs You")
+    assert html2.contains("Morning Plate")
+    assert html2.contains("Inbox")
+    assert html2.contains("class=\"sidebar\"")
+    assert html2.contains("human:marvin")
+    assert html2.contains("Call Ada &lt;b&gt;")
+    assert !html2.contains("<b>")
+}
+
+// ── M3 view rendering ────────────────────────────────────────────────────────
+
+priv fn render_state(s: todo.web.State) -> str {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v)
+    v.render_html(.Static)
+}
+
+priv fn assert_no_spa_anchors(html: str) {
+    assert !html.contains("<a href=\"/")
+    assert !html.contains("<a href=\"#")
+    assert !html.contains("href=\"javascript")
+}
+
+priv fn view_has_key(v: web.View<todo.web.Msg>, key: str) -> bool {
+    for i in 0..v.nodes.len() {
+        if v.nodes[i].key == key { return true }
+    }
+    false
+}
+
+priv fn full_snapshot() -> todo.web.BoardSnapshot {
+    todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Default }
+        columns: [
+            todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }
+            todo.web.Column { id: 11u64, board_id: 1u64, slug: "later", title: "Not Now", kind: .Parked }
+            todo.web.Column { id: 12u64, board_id: 1u64, slug: "done", title: "Done", kind: .Done }
+        ]
+        cards: [
+            todo.web.CardSummary {
+                id: 1u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active,
+                title: "Normal task", rank: 1.0, tags: [todo.web.Tag { name: "outreach", color: "blue" }]
+            }
+            todo.web.CardSummary {
+                id: 2u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active,
+                external_key: .Some("D-007"), title: "Agent task", starred: true, rank: 5.0,
+                needs_human: true, blocked_by: [7u64, 8u64], due_at: .Some("2026-12-31"),
+                claim: .Some(todo.web.ClaimInfo { actor: "agent:x", expires_unix: 600i64 }),
+                steps_done: 1u64, steps_total: 2u64,
+                tags: [todo.web.Tag { name: "urgent", color: "peach" }]
+            }
+            todo.web.CardSummary {
+                id: 3u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active,
+                title: "Starred low rank", starred: true, rank: 2.0
+            }
+        ]
+    }
+}
+
+test "M3 lock screen renders password unlock without signup anchors" {
+    let s = todo.web.State.new()
+    s.auth = .Locked
+    s.login_error = "Bad token"
+    let html = render_state(s)
+    assert html.contains("class=\"lock\"")
+    assert html.contains("type=\"password\"")
+    assert html.contains("Unlock")
+    assert html.contains("Bad token")
+    assert html.contains("Human API token")
+    assert !html.contains("Sign up")
+    assert !html.contains("<a ")
+    assert_no_spa_anchors(html)
+}
+
+test "M3 inbox renders Needs You handoff, Morning Plate and Agent Activity" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active }]
+        open_count: 3u64
+    }]
+    s.inbox = .Some(todo.web.InboxBriefing {
+        needs_human: [todo.web.CardSummary {
+            id: 42u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active,
+            external_key: .Some("D-9"), title: "Approve outreach", needs_human: true,
+            updated_by: "agent:opencode"
+        }]
+        morning_plate: [todo.web.CardSummary {
+            id: 43u64, board_slug: "morning-plate", column_slug: "today", column_kind: .Active,
+            external_key: .Some("M-1"), title: "Slot one note", rank: 1.0
+        }]
+        agent_digest: [todo.web.InboxDigestItem {
+            actor: "agent:x", moved: 2u64, handoffs: 1u64, patches: 3u64, conflicts: 0u64, burst_trips: 1u64
+        }]
+    })
+    s.inbox_details = [todo.web.CardDetail {
+        card: todo.web.Card {
+            id: 42u64, title: "Approve outreach", needs_human: true,
+            human_prompt: .Some(todo.web.HandoffPrompt {
+                ask: "Pick one option"
+                options: ["Alpha", "Beta"]
+                artifacts: ["out/note.md"]
+            })
+        }
+        board_slug: "dev"
+        column_slug: "backlog"
+        column_kind: .Active
+    }]
+    s.inbox_drafts = [todo.web.HandoffDraft { card_id: 42u64, note: "", choice: "Beta" }]
+    s.inbox_events = [todo.web.Event {
+        id: 99u64, board_slug: "dev", external_key: .Some("D-9"), kind: "moved",
+        actor: "agent:x", to_col: .Some("backlog"), created_at: "2026-12-29T10:00:00Z"
+    }]
+    let html = render_state(s)
+    assert html.contains("board-topbar")
+    assert html.contains("board-count")
+    assert html.contains("list-wrap")
+    assert html.contains("list-group__head")
+    assert html.contains("rowdone")
+    assert html.contains("Needs You")
+    assert html.contains("Approve outreach")
+    assert html.contains("agent:opencode")
+    assert html.contains("Pick one option")
+    assert html.contains("Alpha")
+    assert html.contains("Beta")
+    assert html.contains("pill is-picked")
+    assert html.contains("out/note.md")
+    assert html.contains("Approve → Active")
+    assert html.contains("Approve → Done")
+    assert html.contains("Decision note")
+    assert html.contains("Morning Plate")
+    assert html.contains("Slot 1")
+    assert html.contains("Copy Note")
+    assert html.contains("Not Now")
+    assert html.contains("Replied")
+    assert html.contains("Agent Activity &amp; Undo")
+    assert html.contains("Rollback Agent")
+    assert html.contains("2 moved")
+    assert html.contains("1 burst trips")
+    assert html.contains("Undo")
+    assert html.contains("nav__count--amber")
+    assert html.contains("nav__square")
+    assert_no_spa_anchors(html)
+}
+
+test "M3 board kanban and list views render columns, sorting and agent badges" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.now_ms = 0.0
+    s.snapshot = .Some(full_snapshot())
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Outreach }
+        columns: [todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active }]
+        open_count: 3u64
+    }]
+    let order = todo.web.sorted_visible_cards(s)
+    assert order.len() == 3u64
+    assert order[0] == 2u64
+    assert order[1] == 1u64
+    assert order[2] == 0u64
+
+    let html = render_state(s)
+    assert html.contains("Dev")
+    assert html.contains("Backlog")
+    assert html.contains("Not Now")
+    assert html.contains("Done")
+    assert !html.contains("Maybe?")
+    assert html.contains("Needs You")
+    assert html.contains("agent:x")
+    assert !html.contains("Agent agent:x")
+    assert html.contains("Blocked (2)")
+    assert html.contains("Dec 31")
+    assert html.contains("card__check")
+    assert html.contains(">1/2<")
+    assert !html.contains("card__actions")
+    assert html.contains("card__meta")
+    assert html.contains("claim-dot")
+    assert html.contains("D-007")
+    assert html.contains("tag--blue")
+    assert html.contains("tag--peach")
+    assert html.contains("card is-starred")
+    assert html.contains("Claimed")
+    assert html.contains("Include Done")
+    assert !html.contains("Tidy")
+    assert html.contains("New card")
+    assert html.contains("All tags")
+    // Fizzy single-row header, segmented view switch, filter chrome, semantic dots.
+    assert html.contains("board-topbar__left")
+    assert html.contains("board-topbar__right")
+    assert html.contains("board-count")
+    assert html.contains("3 open")
+    assert html.contains("viewseg")
+    assert html.contains("viewseg__btn is-active")
+    assert html.contains("filtersearch")
+    assert html.contains("filterchip")
+    assert html.contains("tagselect")
+    assert html.contains("board-newbtn")
+    assert html.contains("stagedot stagedot--active")
+    assert html.contains("stagedot stagedot--done")
+    // Card tile anatomy: key first, star beside key, compact done/star controls, meta row.
+    assert html.contains("card__top")
+    assert html.contains("card__key")
+    assert html.contains("card__star")
+    assert html.contains("card__iconbtn card__iconbtn--done")
+    assert html.contains("card__iconbtn card__iconbtn--star")
+    assert html.contains("card__check")
+    assert html.contains("duepill")
+    assert html.contains("card__avatar")
+    assert html.contains("flag flag--needs")
+    assert html.contains("flag flag--claim")
+    assert html.contains("flag flag--blocked")
+    assert !html.contains("board-wip")
+    assert !html.contains("column__rail")
+    assert_no_spa_anchors(html)
+
+    s.view_mode = .List
+    let list_html = render_state(s)
+    assert list_html.contains("list-wrap")
+    assert list_html.contains("list-group")
+    assert list_html.contains("list-group__head")
+    assert list_html.contains("list-row is-starred")
+    assert list_html.contains("Needs You")
+    assert list_html.contains("agent:x")
+    assert !list_html.contains("Agent agent:x")
+    assert list_html.contains("rowdone")
+    assert list_html.contains("list-row__meta")
+    assert !list_html.contains("card__actions")
+    assert !list_html.contains("Release")
+    assert !list_html.contains("kanban-scroll")
+    assert_no_spa_anchors(list_html)
+}
+
+priv fn full_dialog_state() -> todo.web.State {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(full_snapshot())
+    let det = todo.web.CardDetail {
+        card: todo.web.Card {
+            id: 42u64, title: "Call Ada", version: 7u64, starred: true,
+            needs_human: true, claim_actor: .Some("agent:x"), claim_expires_at: .Some(99i64),
+            meta_json: "{\"job_url\":\"https://jobs.example/1\",\"proof_url\":\"javascript:alert(1)\"}",
+            body_md: "# Brief\n\nHello **world**.\n\n```sh\necho hi\n```\n\n```js\nlet x = 1\n```",
+            steps: [
+                todo.web.Step { id: "s1", text: "first", done: true }
+                todo.web.Step { id: "s2", text: "second", done: false }
+            ]
+            human_prompt: .Some(todo.web.HandoffPrompt {
+                ask: "Choose a path"
+                options: ["Send", "Hold"]
+                artifacts: ["artifacts/report.md"]
+            })
+        }
+        board_slug: "dev"
+        column_slug: "backlog"
+        column_kind: .Active
+        comments: [
+            todo.web.Comment { id: 1u64, card_id: 42u64, actor: "agent:x", kind: .Handoff, body_md: "please decide", created_at: "2026-12-29" }
+            todo.web.Comment { id: 2u64, card_id: 42u64, actor: "human:marvin", kind: .Decision, body_md: "Ship it", created_at: "2026-12-29" }
+        ]
+        blocked_by: [9u64]
+    }
+    let d = todo.web.DialogState.new(42u64)
+    d.card = .Some(det)
+    d.loading = false
+    d.approve_choice = "Hold"
+    d.copied_block_idx = .Some(0u32)
+    s.dialog = .Some(d)
+    s
+}
+
+test "M3 card dialog renders handoff box, URL chips, markdown copy, steps, comments and rail" {
+    let s = full_dialog_state()
+    let html = render_state(s)
+    assert html.contains("Needs Your Decision")
+    assert html.contains("Choose a path")
+    assert html.contains("Send")
+    assert html.contains("Hold")
+    assert html.contains("pill is-picked")
+    assert html.contains("artifacts/report.md")
+    assert html.contains("Approve → Active")
+    assert html.contains("Approve → Done")
+    assert html.contains("Agent lease: agent:x")
+    assert html.contains("Release")
+    assert html.contains("Blocked by #9")
+    assert html.contains("jobs.example/1")
+    assert html.contains("Role ↗")
+    assert html.contains("target=\"_blank\"")
+    assert html.contains("rel=\"noopener noreferrer\"")
+    assert !html.contains("javascript:alert")
+    assert html.contains("code-block__lang")
+    assert html.contains("code-block__count")
+    assert html.contains("7 chars")
+    assert html.contains("Copied!")
+    assert html.contains("Copy")
+    assert html.contains("step is-done")
+    assert html.contains("type=\"checkbox\"")
+    assert html.contains("Add step")
+    assert html.contains("comment--handoff")
+    assert html.contains("comment--decision")
+    assert html.contains("please decide")
+    assert html.contains("Add comment")
+    assert html.contains("Done")
+    assert html.contains("Not Now")
+    assert !html.contains("Replied")
+    assert html.contains("Move")
+    assert html.contains("Edit")
+    assert html.contains("Delete")
+    assert_no_spa_anchors(html)
+
+    // Replied action appears only on outreach boards.
+    let so = full_dialog_state()
+    let snap = full_snapshot()
+    snap.board.policy = .Outreach
+    so.snapshot = .Some(snap)
+    let ohtml = render_state(so)
+    assert ohtml.contains("Replied")
+}
+
+test "M3 card dialog edit mode renders title, markdown, due/clear, rank and tags" {
+    let s = full_dialog_state()
+    s.dialog = match s.dialog {
+        .Some(d) => {
+            let d2 = d
+            d2.editing = true
+            d2.edit_title = "Call Ada Lovelace"
+            d2.edit_body = "# Edited"
+            d2.edit_due = "2026-12-31"
+            d2.edit_rank = "2.5"
+            d2.edit_tags = "outreach, urgent"
+            d2.edit_tags_list = [
+                todo.web.Tag { name: "outreach", color: "blue" }
+                todo.web.Tag { name: "urgent", color: "peach" }
+            ]
+            .Some(d2)
+        }
+        .None => .None
+    }
+    let html = render_state(s)
+    assert html.contains("Call Ada Lovelace")
+    assert html.contains("Edited")
+    assert html.contains("Today")
+    assert html.contains("Tomorrow")
+    assert html.contains("+4d")
+    assert html.contains("Clear")
+    assert html.contains("tag-editor")
+    assert html.contains("edit-tag-input")
+    assert html.contains("outreach")
+    assert html.contains("urgent")
+    assert html.contains("tag-swatch")
+    assert html.contains("Save")
+    assert html.contains("Cancel")
+    assert !html.contains("Needs Your Decision")
+    assert_no_spa_anchors(html)
+}
+
+test "M3 modals render new card, new board policy selector and rollback fields" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(full_snapshot())
+    s.modal = .Some(.NewCard(todo.web.NewCardForm {
+        title: "New thing", body_md: "Body", column: "backlog", external_key: "D-1", due_at: "2026-12-31", starred: true, assignee_kind: .Human
+    }))
+    let html = render_state(s)
+    assert html.contains("New Card")
+    assert html.contains("External key")
+    assert html.contains("D-1")
+    assert html.contains("Starred")
+    assert html.contains("checked")
+    assert html.contains("Save card")
+    assert html.contains("Cancel")
+    assert_no_spa_anchors(html)
+
+    s.modal = .Some(.NewBoard(todo.web.NewBoardForm { slug: "outreach", title: "Outreach", policy: .Outreach }))
+    let bhtml = render_state(s)
+    assert bhtml.contains("New Board")
+    assert bhtml.contains("Policy")
+    assert bhtml.contains("Outreach")
+    assert bhtml.contains("Default")
+    assert bhtml.contains("selected")
+    assert bhtml.contains("Save board")
+    assert_no_spa_anchors(bhtml)
+
+    s.modal = .Some(.Rollback(todo.web.RollbackForm { actor: "agent:x", since: "2026-12-29T00:00:00Z", dry_run: true }))
+    let rhtml = render_state(s)
+    assert rhtml.contains("Rollback Agent")
+    assert rhtml.contains("agent:x")
+    assert rhtml.contains("Since")
+    assert rhtml.contains("Dry run")
+    assert rhtml.contains("Preview rollback")
+    assert_no_spa_anchors(rhtml)
+}
+
+test "M3 reducer supports explicit New Board policy and inbox handoff approvals" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 5u64, slug: "dev", title: "Dev" }
+        columns: [
+            todo.web.Column { id: 1u64, board_id: 5u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }
+            todo.web.Column { id: 2u64, board_id: 5u64, slug: "done", title: "Done", kind: .Done }
+        ]
+        open_count: 0u64
+    }]
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenNewBoard, web.Event.empty(), mut cmds)
+    todo.web.on(mut s, .NewBoardSlugInput, web.Event.text(web.EVENT_INPUT, "outreach"), mut cmds)
+    todo.web.on(mut s, .NewBoardTitleInput, web.Event.text(web.EVENT_INPUT, "Outreach"), mut cmds)
+    todo.web.on(mut s, .NewBoardPolicyPick, web.Event.text(web.EVENT_CHANGE, "Outreach"), mut cmds)
+    todo.web.on(mut s, .NewBoardSubmit, web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.contains("\"policy\":\"Outreach\"")
+    assert p.contains("\"slug\":\"today\"")
+    assert p.contains("\"human_only_cols\":[\"done\",\"replied\"]")
+
+    s.inbox = .Some(todo.web.InboxBriefing {
+        needs_human: [todo.web.CardSummary { id: 42u64, board_slug: "dev", column_slug: "backlog", title: "Approve" }]
+    })
+    s.inbox_details = [todo.web.CardDetail {
+        card: todo.web.Card { id: 42u64, title: "Approve", human_prompt: .Some(todo.web.HandoffPrompt { options: ["Send", "Hold"] }) }
+        board_slug: "dev"
+        column_slug: "backlog"
+        column_kind: .Active
+    }]
+    let cmds2 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .InboxOptionPick(42u64, 1u32), web.Event.empty(), mut cmds2)
+    todo.web.on(mut s, .InboxNoteInput(42u64), web.Event.text(web.EVENT_INPUT, "go ahead"), mut cmds2)
+    todo.web.on(mut s, .InboxApproveActive(42u64), web.Event.empty(), mut cmds2)
+    assert cmds2.host.len() == 1u64
+    let ap = host_str(cmds2.host[0])
+    assert ap.starts_with("POST\n/api/cards/42/approve\n")
+    assert ap.contains("\"note\":\"go ahead\"")
+    assert ap.contains("to_col")
+}
+
+test "M3 PlateCopy fetches missing detail and copies block 0 without a snapshot" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Inbox
+    s.inbox = .Some(todo.web.InboxBriefing {
+        morning_plate: [todo.web.CardSummary { id: 77u64, board_slug: "morning-plate", column_slug: "today", title: "Slot 1" }]
+    })
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .PlateCopy(77u64), web.Event.empty(), mut cmds)
+    assert cmds.host.len() == 1u64
+    let p = host_str(cmds.host[0])
+    assert p.starts_with("GET\n/api/cards/77\n")
+    let rid = cmds.host[0].req_id
+    let det = todo.web.CardDetail {
+        card: todo.web.Card { id: 77u64, title: "Slot 1", body_md: "# Note\n\n```\nSend the email now.\n```\n\ntrailing" }
+        board_slug: "morning-plate"
+        column_slug: "today"
+        column_kind: .Active
+    }
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, rid, std.json.encode(det)), mut c2)
+    assert c2.host.len() == 2u64
+    assert c2.host[0].kind == web.CMD_CLIPBOARD_WRITE
+    assert host_str(c2.host[0]) == "Send the email now."
+    assert c2.host[1].kind == web.CMD_TIMEOUT
+}
+
+priv fn option_is_selected(html: str, value: str) -> bool {
+    let needle = "<option value=\"${value}\""
+    let at = std.text.find_from(html, needle, 0u64) ?? html.len()
+    if at >= html.len() { return false }
+    let end = std.text.find_from(html, ">", at) ?? html.len()
+    let sel = std.text.find_from(html, " selected", at) ?? html.len()
+    sel < end
+}
+
+priv fn radio_is_checked(html: str, value: str) -> bool {
+    let needle = "value=\"${value}\""
+    let at = std.text.find_from(html, needle, 0u64) ?? html.len()
+    if at >= html.len() { return false }
+    let end = std.text.find_from(html, ">", at) ?? html.len()
+    let checked = std.text.find_from(html, " checked", at) ?? html.len()
+    checked < end
+}
+
+test "M3 Move column list marks the card's current column selected" {
+    let s = full_dialog_state()
+    let html = render_state(s)
+    assert html.contains("dialog__move-row is-current")
+    assert radio_is_checked(html, "backlog")
+    assert !radio_is_checked(html, "later")
+    assert !radio_is_checked(html, "done")
+}
+
+test "M3 tag filter preserves an active zero-match tag and selects All tags when empty" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(full_snapshot())
+    s.filters.filter_tag = "ghost"
+    let html = render_state(s)
+    assert option_is_selected(html, "ghost")
+    assert !option_is_selected(html, "")
+
+    s.filters.filter_tag = ""
+    let html2 = render_state(s)
+    assert option_is_selected(html2, "")
+    assert !option_is_selected(html2, "ghost")
+}
+
+// ── P1 design system: time_fmt + ds primitives ──────────────────────────────
+
+test "P1 time_fmt parses RFC 3339 UTC, offsets, date-only and rejects bad input" {
+    assert (todo.web.parse_rfc3339_secs("2026-12-29T18:00:00Z") ?? -1i64) == 1798567200i64
+    assert (todo.web.parse_rfc3339_secs("2026-12-29T18:00:00+05:30") ?? -1i64) == 1798547400i64
+    assert (todo.web.parse_rfc3339_secs("2026-12-29T14:00:00-04:00") ?? -1i64) == 1798567200i64
+    assert (todo.web.parse_rfc3339_secs("2026-12-29") ?? -1i64) == 1798502400i64
+    assert (todo.web.parse_rfc3339_secs("1970-01-01") ?? -1i64) == 0i64
+    assert todo.web.parse_rfc3339_secs("") is .None
+    assert todo.web.parse_rfc3339_secs("not-a-date") is .None
+    assert todo.web.parse_rfc3339_secs("2026-13-01") is .None
+    assert todo.web.parse_rfc3339_secs("2026-02-30") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T25:00:00Z") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T18:00:00+99:00") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T18:00:00Q") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-") is .None
+    assert (todo.web.parse_rfc3339_secs("2026-12-29T18:00:00.12Z") ?? -1i64) == 1798567200i64
+}
+
+test "P1 time_fmt formats relative times" {
+    let now_ms = 1798538400000i64
+    assert todo.web.format_relative("2026-12-29T09:59:30Z", now_ms) == "just now"
+    assert todo.web.format_relative("2026-12-29T09:56:00Z", now_ms) == "4m ago"
+    assert todo.web.format_relative("2026-12-29T08:00:00Z", now_ms) == "2h ago"
+    assert todo.web.format_relative("2026-12-26T10:00:00Z", now_ms) == "3d ago"
+    assert todo.web.format_relative("2026-12-20T10:00:00Z", now_ms) == "Dec 20"
+    assert todo.web.format_relative("garbage", now_ms) == "garbage"
+}
+
+test "P1 time_fmt due labels and tones" {
+    let now_ms = 1798538400000i64
+    let overdue = todo.web.format_due("2026-12-27T18:00:00Z", now_ms)
+    assert overdue.text == "Overdue 2d"
+    assert overdue.tone == .Overdue
+    let today = todo.web.format_due("2026-12-29T18:00:00+05:30", now_ms)
+    assert today.text == "Due today"
+    assert today.tone == .Today
+    let tomorrow = todo.web.format_due("2026-12-30T18:00:00+05:30", now_ms)
+    assert tomorrow.text == "Due tomorrow"
+    assert tomorrow.tone == .Soon
+    let future = todo.web.format_due("2026-12-31T18:00:00+05:30", now_ms)
+    assert future.text == "Due Dec 31"
+    assert future.tone == .Normal
+    let bad = todo.web.format_due("bogus", now_ms)
+    assert bad.text == "bogus"
+    assert bad.tone == .Normal
+}
+
+test "P1 time_fmt lease countdown and due presets" {
+    let now_ms = 1798538400000i64
+    assert todo.web.format_lease_remaining(1798538940i64, now_ms) == "9m left"
+    assert todo.web.format_lease_remaining(1798538430i64, now_ms) == "<1m left"
+    assert todo.web.format_lease_remaining(1798538399i64, now_ms) == "Expired"
+    assert todo.web.due_preset_iso(now_ms, 0i64) == "2026-12-29T18:00:00+05:30"
+    assert todo.web.due_preset_iso(now_ms, 2i64) == "2026-12-31T18:00:00+05:30"
+    assert todo.web.due_preset_iso(now_ms, -1i64) == "2026-12-28T18:00:00+05:30"
+}
+
+test "P1 time_fmt respects IST (+05:30) midnight boundary" {
+    // 2026-12-29T19:00:00Z == 2026-12-30 00:30:00+05:30
+    let now_ist_after_midnight = 1798570800000i64
+    let preset = todo.web.due_preset_iso(now_ist_after_midnight, 0i64)
+    assert preset == "2026-12-30T18:00:00+05:30"
+    let due_today = todo.web.format_due(preset, now_ist_after_midnight)
+    assert due_today.text == "Due today"
+    assert due_today.tone == .Today
+
+    // 2026-12-29T18:29:59Z == 2026-12-29 23:59:59+05:30 (still Dec 29 IST)
+    let before_ist_midnight = 1798568999000i64
+    assert todo.web.due_preset_iso(before_ist_midnight, 0i64) == "2026-12-29T18:00:00+05:30"
+    let due_tom = todo.web.format_due("2026-12-30T00:30:00+05:30", before_ist_midnight)
+    assert due_tom.text == "Due tomorrow"
+    assert due_tom.tone == .Soon
+
+    // format_relative uses +05:30 local date when older than 7 days
+    assert todo.web.format_relative("2026-12-20T19:00:00Z", now_ist_after_midnight) == "Dec 21"
+}
+
+test "P1 time_fmt validates leap years and rejects multibyte UTF-8 safely" {
+    assert (todo.web.parse_rfc3339_secs("2024-02-29") ?? -1i64) == 1709164800i64
+    assert todo.web.parse_rfc3339_secs("1900-02-29") is .None
+    assert (todo.web.parse_rfc3339_secs("2000-02-29") ?? -1i64) == 951782400i64
+    assert todo.web.parse_rfc3339_secs("2026-04-31") is .None
+
+    assert todo.web.parse_rfc3339_secs("éééé-12-29") is .None
+    assert todo.web.parse_rfc3339_secs("📅2026-12-29") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29é") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T18:00:00é") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T18:00:00.12é") is .None
+    assert todo.web.parse_rfc3339_secs("2026-12-29T18:00:00+05:30🦀") is .None
+    assert todo.web.format_due("🦀-bad-date", 1798570800000i64).text == "🦀-bad-date"
+    assert todo.web.format_relative("café-time", 1798570800000i64) == "café-time"
+}
+
+test "P1 ds_btn renders button type, variant, size and kbd" {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.ds_btn(.Primary, .Md, "Save", .Some("S"), todo.web.Msg.Refresh, mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("type=\"button\"")
+    assert html.contains("ds-btn ds-btn--primary ds-btn--md")
+    assert html.contains("ds-btn__label")
+    assert html.contains("ds-kbd")
+    assert html.contains(">Save<")
+    assert !html.contains("<a ")
+}
+
+test "P1 ds_submit_btn renders submit button" {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.ds_submit_btn(.Success, .Sm, "Create", .None, mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("type=\"submit\"")
+    assert html.contains("ds-btn ds-btn--success ds-btn--sm")
+    assert !html.contains("ds-kbd")
+}
+
+test "P1 ds_badge, ds_pill, ds_kbd and ds_section_head render classes" {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.ds_badge(.Gold, "3/3 WIP", mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("class=\"ds-badge ds-badge--gold\"")
+    assert html.contains("3/3 WIP")
+
+    let v2 = web.View.new<todo.web.Msg>()
+    todo.web.ds_pill("Starred", true, .Some(2u64), todo.web.Msg.ToggleStarred, mut v2)
+    let html2 = v2.render_html(.Static)
+    assert html2.contains("ds-pill is-active")
+    assert html2.contains("aria-pressed=\"true\"")
+    assert html2.contains("class=\"ds-pill__count\"")
+    assert html2.contains(">2<")
+
+    let v3 = web.View.new<todo.web.Msg>()
+    todo.web.ds_kbd("Ctrl+K", mut v3)
+    let html3 = v3.render_html(.Static)
+    assert html3.contains("class=\"ds-kbd\"")
+    assert html3.contains("Ctrl+K")
+
+    let v4 = web.View.new<todo.web.Msg>()
+    todo.web.ds_section_head("Morning Plate", .Some(3u64), "Three cards today", mut v4)
+    let html4 = v4.render_html(.Static)
+    assert html4.contains("ds-section-head")
+    assert html4.contains("ds-section-head__title")
+    assert html4.contains("ds-section-head__count")
+    assert html4.contains(">3<")
+    assert html4.contains("Three cards today")
+}
+
+test "P1 ds_empty_state teaches and renders the action button" {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.ds_empty_state("Nothing waiting", "Cards that need you land here.", .Some("Open Inbox"), .Some("I"), .Some(todo.web.Msg.GoInbox), mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("ds-empty")
+    assert html.contains("Nothing waiting")
+    assert html.contains("Cards that need you land here.")
+    assert html.contains("ds-btn ds-btn--primary ds-btn--md")
+    assert html.contains("Open Inbox")
+    assert html.contains("ds-kbd")
+    assert html.contains("type=\"button\"")
+
+    let v2 = web.View.new<todo.web.Msg>()
+    todo.web.ds_empty_state("Quiet", "No action needed.", .None, .None, .None, mut v2)
+    let html2 = v2.render_html(.Static)
+    assert html2.contains("ds-empty")
+    assert !html2.contains("ds-btn")
+}
+
+test "P1 ds_progress clamps width and warns at cap" {
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.ds_progress(5u64, 3u64, true, mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("ds-progress is-warn")
+    assert html.contains("width: 100%")
+    assert html.contains(">3/3<")
+
+    let v2 = web.View.new<todo.web.Msg>()
+    todo.web.ds_progress(1u64, 4u64, true, mut v2)
+    let html2 = v2.render_html(.Static)
+    assert html2.contains("ds-progress")
+    assert !html2.contains("is-warn")
+    assert html2.contains("width: 25%")
+    assert html2.contains(">1/4<")
+
+    let v3 = web.View.new<todo.web.Msg>()
+    todo.web.ds_progress(2u64, 0u64, true, mut v3)
+    let html3 = v3.render_html(.Static)
+    assert html3.contains("width: 0%")
+    assert !html3.contains("is-warn")
+    assert html3.contains(">2/0<")
+}
+
+test "P1 ds skeletons render realistic shimmer geometry" {
+    let iv = web.View.new<todo.web.Msg>()
+    todo.web.ds_skeleton_inbox(mut iv)
+    let ih = iv.render_html(.Static)
+    assert ih.contains("ds-skeleton ds-skeleton--inbox")
+    assert std.text.count(ih, "ds-skeleton__card") == 3u64
+    assert std.text.count(ih, "ds-skeleton__line--title") == 3u64
+    assert ih.contains("aria-hidden=\"true\"")
+
+    let bv = web.View.new<todo.web.Msg>()
+    todo.web.ds_skeleton_board(mut bv)
+    let bh = bv.render_html(.Static)
+    assert bh.contains("ds-skeleton ds-skeleton--board")
+    assert std.text.count(bh, "ds-skeleton__column") == 3u64
+    assert std.text.count(bh, "ds-skeleton__line--body") == 6u64
+
+    let dv = web.View.new<todo.web.Msg>()
+    todo.web.ds_skeleton_dialog(mut dv)
+    let dh = dv.render_html(.Static)
+    assert dh.contains("ds-skeleton ds-skeleton--dialog")
+    assert dh.contains("ds-skeleton__dialog-grid")
+    assert dh.contains("ds-skeleton__panel--main")
+    assert dh.contains("ds-skeleton__panel--rail")
+}
+
+// ── P2 wave: URL, optimistic UI, undo delete, features ───────────────────────
+
+priv fn has_kind(cmds: web.Cmds<todo.web.Msg>, kind: u8) -> bool {
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn kind_payload(cmds: web.Cmds<todo.web.Msg>, kind: u8) -> str {
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == kind { return host_str(cmds.host[i]) }
+    }
+    ""
+}
+
+priv fn last_timeout_id(cmds: web.Cmds<todo.web.Msg>) -> u32 {
+    let rid = 0u32
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_TIMEOUT { rid = cmds.host[i].req_id }
+    }
+    rid
+}
+
+priv fn first_timeout_id(cmds: web.Cmds<todo.web.Msg>) -> u32 {
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_TIMEOUT { return cmds.host[i].req_id }
+    }
+    0u32
+}
+
+priv fn move_state() -> todo.web.State {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [
+            todo.web.Column { id: 2u64, board_id: 1u64, slug: "today", title: "Today", kind: .Active, is_default: true }
+            todo.web.Column { id: 3u64, board_id: 1u64, slug: "done", title: "Done", kind: .Done }
+            todo.web.Column { id: 4u64, board_id: 1u64, slug: "later", title: "Not Now", kind: .Parked }
+        ]
+        cards: [
+            todo.web.CardSummary { id: 42u64, board_slug: "dev", column_slug: "today", column_kind: .Active, title: "Call Ada", rank: 10.0 }
+        ]
+    })
+    s
+}
+
+test "P2 URL deep-link parsing applies boot route, popstate pushes no history, nav pushes paths" {
+    let r1 = todo.web.parse_path_route("/inbox")
+    assert r1.has_target
+    assert r1.route == .Inbox
+    assert r1.card_id is .None
+    let r2 = todo.web.parse_path_route("/boards/morning-plate?x=1#hash")
+    assert r2.has_target
+    assert r2.route == .Board
+    assert r2.board_slug == "morning-plate"
+    let r3 = todo.web.parse_path_route("/cards/42")
+    assert r3.has_target
+    assert r3.card_id == .Some(42u64)
+    let r4 = todo.web.parse_path_route("/")
+    assert !r4.has_target
+    assert !todo.web.parse_path_route("/cards/abc").has_target
+
+    // Boot: /boards/morning-plate waits for auth + boards, then opens that board.
+    let s = todo.web.State.new()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.PopState("/boards/morning-plate"), mut c0)
+    assert s.desired_route is .Some(_)
+    assert !has_kind(c0, web.CMD_PUSH_STATE)
+
+    s.auth = .Authed
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 9u64, slug: "morning-plate", title: "Morning Plate", policy: .Outreach }
+    }]
+    s.boards_loaded = true
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.PopState("/boards/morning-plate"), mut c1)
+    assert s.route == .Board
+    assert s.active_board_slug == "morning-plate"
+    assert !has_kind(c1, web.CMD_PUSH_STATE)
+    let fetches = fetch_cmds(c1)
+    assert fetches.len() >= 1u64
+    assert host_str(c1.host[fetches[0]]).contains("/api/boards/morning-plate/cards?")
+
+    // Boot: /cards/42 opens card 42.
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, web.HostEvent.PopState("/cards/42"), mut c2)
+    assert s2.dialog is .Some(_)
+    match s2.dialog {
+        .Some(d) => assert d.card_id == 42u64
+        .None => assert false
+    }
+    let f2 = fetch_cmds(c2)
+    assert host_str(c2.host[f2[0]]).starts_with("GET\n/api/cards/42\n")
+
+    // Navigation pushes paths.
+    let s3 = todo.web.State.new()
+    s3.auth = .Authed
+    s3.boards = [todo.web.BoardSummary { board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" } }]
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s3, .GoBoard(1u64), web.Event.empty(), mut c3)
+    assert kind_payload(c3, web.CMD_PUSH_STATE) == "/boards/dev"
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s3, .OpenCard(42u64), web.Event.empty(), mut c4)
+    assert kind_payload(c4, web.CMD_PUSH_STATE) == "/cards/42"
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s3, .CloseDialog, web.Event.empty(), mut c5)
+    assert kind_payload(c5, web.CMD_PUSH_STATE) == "/boards/dev"
+    let c6 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s3, .GoInbox, web.Event.empty(), mut c6)
+    assert kind_payload(c6, web.CMD_PUSH_STATE) == "/inbox"
+    assert has_kind(c6, web.CMD_SET_TITLE)
+}
+
+test "P2 optimistic move updates column, shows Undo toast and reverses on UndoLastMove" {
+    let s = move_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardDone(42u64), web.Event.empty(), mut cmds)
+    let c = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert c.column_slug == "done"
+    assert c.column_kind == .Done
+    match s.toast {
+        .Some(t) => {
+            assert t.text == "Moved to Done"
+            assert t.action_label == .Some("Undo")
+            assert t.action_msg == .Some(todo.web.Msg.UndoLastMove)
+        }
+        .None => assert false
+    }
+    let fetches = fetch_cmds(cmds)
+    assert host_str(cmds.host[fetches[0]]).starts_with("POST\n/api/cards/42/move\n")
+    assert host_str(cmds.host[fetches[0]]).contains("\"column\":\"done\"")
+    assert has_kind(cmds, web.CMD_TIMEOUT)
+
+    // Undo posts a move back to the previous column.
+    let cu = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .UndoLastMove, web.Event.empty(), mut cu)
+    let fu = fetch_cmds(cu)
+    assert fu.len() == 1u64
+    assert host_str(cu.host[fu[0]]).starts_with("POST\n/api/cards/42/move\n")
+    assert host_str(cu.host[fu[0]]).contains("\"column\":\"today\"")
+    let c2 = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert c2.column_slug == "today"
+}
+
+test "P2 optimistic move rolls back on 409 and 500" {
+    let s = move_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardNotNow(42u64), web.Event.empty(), mut cmds)
+    let c = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert c.column_slug == "later"
+    let rid = cmds.host[fetch_cmds(cmds)[0]].req_id
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let env = r#"{"code":"Conflict","message":"stale move","retryable":true,"hint":"","details_json":"{}"}"#
+    let _ = todo.web.notify(mut s, fit(409u32, rid, env), mut c2)
+    let back = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert back.column_slug == "today"
+    assert back.column_kind == .Active
+
+    let s2 = move_state()
+    let cmds2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .CardNotNow(42u64), web.Event.empty(), mut cmds2)
+    let rid2 = cmds2.host[fetch_cmds(cmds2)[0]].req_id
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, fit(500u32, rid2, r#"{"code":"Internal","message":"boom"}"#), mut c3)
+    let back2 = todo.web.snapshot_card(s2, 42u64) ?? todo.web.CardSummary {}
+    assert back2.column_slug == "today"
+    assert has_kind(c3, web.CMD_TIMEOUT)
+}
+
+priv fn delete_state() -> todo.web.State {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Inbox
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "today", title: "Today", kind: .Active, is_default: true }]
+        cards: [todo.web.CardSummary { id: 42u64, board_slug: "dev", column_slug: "today", column_kind: .Active, title: "Doomed" }]
+    })
+    s.inbox = .Some(todo.web.InboxBriefing {
+        needs_human: [todo.web.CardSummary { id: 42u64, title: "Doomed", needs_human: true }]
+        morning_plate: [todo.web.CardSummary { id: 42u64, title: "Doomed" }]
+    })
+    let d = todo.web.DialogState.new(42u64)
+    d.card = .Some(todo.web.CardDetail {
+        card: todo.web.Card { id: 42u64, title: "Doomed" }
+        board_slug: "dev"
+        column_slug: "today"
+        column_kind: .Active
+    })
+    d.loading = false
+    s.dialog = .Some(d)
+    s
+}
+
+test "P2 optimistic delete hides immediately, CancelPendingDelete restores with zero DELETE" {
+    let s = delete_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .RequestDelete(42u64), web.Event.empty(), mut cmds)
+    assert s.dialog is .None
+    assert s.pending_delete is .Some(_)
+    assert todo.web.visible_cards(s).len() == 0u64
+    assert todo.web.visible_needs_human(s).len() == 0u64
+    assert todo.web.visible_morning_plate(s).len() == 0u64
+    let seq = match s.pending_delete {
+        .Some(pd) => pd.seq
+        .None => 0u64
+    }
+    assert seq > 0u64
+    assert fetch_cmds(cmds).len() == 0u64
+    match s.toast {
+        .Some(t) => {
+            assert t.text == "Deleted card"
+            assert t.action_label == .Some("Undo")
+            assert t.action_msg == .Some(todo.web.Msg.CancelPendingDelete(seq))
+        }
+        .None => assert false
+    }
+
+    let cu = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CancelPendingDelete(seq), web.Event.empty(), mut cu)
+    assert s.pending_delete is .None
+    assert todo.web.visible_cards(s).len() == 1u64
+    assert todo.web.visible_needs_human(s).len() == 1u64
+    assert fetch_cmds(cu).len() == 0u64
+    assert !has_kind(cu, web.CMD_FETCH_EX)
+}
+
+test "P2 pending delete timeout sends DELETE /api/cards/{id}" {
+    let s = delete_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .RequestDelete(42u64), web.Event.empty(), mut cmds)
+    let tid = last_timeout_id(cmds)
+    assert tid != 0u32
+    // The armed timeout is 5500ms.
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(tid), mut c2)
+    let fetches = fetch_cmds(c2)
+    assert fetches.len() == 1u64
+    assert host_str(c2.host[fetches[0]]).starts_with("DELETE\n/api/cards/42\n")
+}
+
+test "P2 optimistic step toggle flips immediately and rolls back on error" {
+    let s = open_card_state()
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "waiting_human", title: "Waiting", kind: .WaitingHuman }]
+        cards: [todo.web.CardSummary { id: 42u64, board_slug: "dev", column_slug: "waiting_human", column_kind: .WaitingHuman, title: "Call Ada", steps_done: 1u64, steps_total: 1u64 }]
+    })
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .StepToggle(0u32), web.Event.empty(), mut cmds)
+    // sample_card has step done=true; toggling makes it false immediately.
+    assert !card_of(dlg(s)).card.steps[0].done
+    let sc = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert sc.steps_done == 0u64
+    let rid = cmds.host[fetch_cmds(cmds)[0]].req_id
+
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(500u32, rid, r#"{"code":"Internal","message":"nope"}"#), mut c2)
+    assert card_of(dlg(s)).card.steps[0].done
+    let sc2 = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert sc2.steps_done == 1u64
+}
+
+test "P2 post_dep matches transport DepBody wire JSON and patch_assignee sends only assignee_kind" {
+    assert std.json.encode(todo.web.DepReqBody { blocked_by_id: 7u64, remove: false }) == "{\"blocked_by_id\":7,\"remove\":false}"
+    assert std.json.encode(todo.web.DepReqBody { blocked_by_id: 9u64, remove: true }) == "{\"blocked_by_id\":9,\"remove\":true}"
+    let req = todo.web.post_dep(42u64, 7u64, false)
+    let enc = web.FetchReq.encode(req)
+    let wire = std.text.from_utf8_lossy(enc.view_of())
+    assert wire.starts_with("POST\n/api/cards/42/deps\n")
+    assert wire.contains("{\"blocked_by_id\":7,\"remove\":false}")
+
+    let rm = todo.web.post_dep(42u64, 7u64, true)
+    let wire2 = std.text.from_utf8_lossy(web.FetchReq.encode(rm).view_of())
+    assert wire2.contains("{\"blocked_by_id\":7,\"remove\":true}")
+
+    assert todo.web.patch_assignee(.Human) == "{\"assignee_kind\":\"Human\"}"
+    assert todo.web.patch_assignee(.Agent) == "{\"assignee_kind\":\"Agent\"}"
+    assert todo.web.patch_assignee(.Any) == "{\"assignee_kind\":\"Any\"}"
+    assert todo.web.parse_assignee("Agent") == .Agent
+    assert todo.web.parse_assignee("human") == .Human
+    assert todo.web.parse_assignee("x") == .Any
+    assert !todo.web.patch_assignee(.Human).contains("title")
+
+    // Dep add/remove through the dialog posts to /api/cards/42/deps.
+    let s = open_card_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .DepAdd(7u64), web.Event.empty(), mut cmds)
+    let f1 = fetch_cmds(cmds)
+    assert f1.len() == 1u64
+    let p1 = host_str(cmds.host[f1[0]])
+    assert p1.starts_with("POST\n/api/cards/42/deps\n")
+    assert p1.contains("{\"blocked_by_id\":7,\"remove\":false}")
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .DepRemove(7u64), web.Event.empty(), mut c2)
+    let f2 = fetch_cmds(c2)
+    assert host_str(c2.host[f2[0]]).contains("{\"blocked_by_id\":7,\"remove\":true}")
+}
+
+test "P2 color-preserving tag chips, assignee edit and due presets" {
+    let s = open_card_state()
+    s.now_ms = 1798538400000.0
+    let cols = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .EditStart, web.Event.empty(), mut cols)
+    let d = dlg(s)
+    assert d.edit_tags_list.len() == 1u64
+    assert d.edit_tags_list[0].name == "outreach"
+    assert d.edit_tags_list[0].color == "blue"
+
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .EditTagDraftInput, web.Event.text(web.EVENT_INPUT, "fresh"), mut cmds)
+    todo.web.on(mut s, .EditTagColorCycle, web.Event.empty(), mut cmds)
+    assert dlg(s).edit_tag_color == "peach"
+    todo.web.on(mut s, .EditTagAdd, web.Event.empty(), mut cmds)
+    assert dlg(s).edit_tags_list.len() == 2u64
+    assert dlg(s).edit_tags_list[0].color == "blue"
+    assert dlg(s).edit_tags_list[1].name == "fresh"
+    assert dlg(s).edit_tags_list[1].color == "peach"
+    assert dlg(s).edit_tags == "outreach, fresh"
+
+    todo.web.on(mut s, .EditTagRemove(0u32), web.Event.empty(), mut cmds)
+    assert dlg(s).edit_tags_list.len() == 1u64
+    assert dlg(s).edit_tags_list[0].name == "fresh"
+
+    todo.web.on(mut s, .DialogSetAssignee(.Agent), web.Event.empty(), mut cmds)
+    assert dlg(s).assignee_kind == .Agent
+
+    todo.web.on(mut s, .EditDuePreset(0i32), web.Event.empty(), mut cmds)
+    assert dlg(s).edit_due == "2026-12-29T18:00:00+05:30"
+    todo.web.on(mut s, .EditDuePreset(1i32), web.Event.empty(), mut cmds)
+    assert dlg(s).edit_due == "2026-12-30T18:00:00+05:30"
+    todo.web.on(mut s, .EditDuePreset(4i32), web.Event.empty(), mut cmds)
+    assert dlg(s).edit_due == "2027-01-02T18:00:00+05:30"
+    todo.web.on(mut s, .EditDuePreset(-1i32), web.Event.empty(), mut cmds)
+    assert dlg(s).edit_due == ""
+    todo.web.on(mut s, .EditDuePreset(0i32), web.Event.empty(), mut cmds)
+
+    let cs = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .DialogSave, web.Event.empty(), mut cs)
+    let fs = fetch_cmds(cs)
+    assert fs.len() == 1u64
+    let p = host_str(cs.host[fs[0]])
+    assert p.contains("\"assignee_kind\":\"Agent\"")
+    assert p.contains("\"tags\":[{\"name\":\"fresh\",\"color\":\"peach\"}]")
+    assert p.contains("2026-12-29T18:00:00+05:30")
+
+    // Legacy CSV edits keep the old color for existing tag names.
+    assert todo.web.reconcile_tag_colors([todo.web.Tag { name: "outreach", color: "blue" }], todo.web.parse_tags_csv("outreach, urgent")).len() == 2u64
+    let rec = todo.web.reconcile_tag_colors([todo.web.Tag { name: "outreach", color: "blue" }], todo.web.parse_tags_csv("outreach, urgent"))
+    assert rec[0].color == "blue"
+    assert rec[1].color == ""
+
+    // Non-edit assignee change PATCHes immediately.
+    let s2 = open_card_state()
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .DialogSetAssignee(.Human), web.Event.empty(), mut c2)
+    let f2 = fetch_cmds(c2)
+    assert f2.len() == 1u64
+    assert host_str(c2.host[f2[0]]).starts_with("PATCH\n/api/cards/42\n")
+    assert host_str(c2.host[f2[0]]).contains("{\"assignee_kind\":\"Human\"}")
+}
+
+test "P2 rank reorder midpoint calculation and PATCH rank" {
+    let ranks: Vec<f64> = [10.0, 20.0, 30.0]
+    match todo.web.rank_after_move(ranks.clone(), 2u64, true) {
+        .Some(v) => assert v == 15.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(ranks.clone(), 1u64, true) {
+        .Some(v) => assert v == 9.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(ranks.clone(), 0u64, true) {
+        .Some(_) => assert false
+        .None => assert true
+    }
+    match todo.web.rank_after_move(ranks.clone(), 0u64, false) {
+        .Some(v) => assert v == 25.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(ranks.clone(), 2u64, false) {
+        .Some(_) => assert false
+        .None => assert true
+    }
+
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }]
+        cards: [
+            todo.web.CardSummary { id: 1u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "A", rank: 10.0 }
+            todo.web.CardSummary { id: 2u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "B", rank: 20.0 }
+            todo.web.CardSummary { id: 3u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "C", rank: 30.0 }
+        ]
+    })
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardMoveUp(3u64), web.Event.empty(), mut cmds)
+    match todo.web.snapshot_rank(s, 3u64) {
+        .Some(v) => assert v == 15.0
+        .None => assert false
+    }
+    let f1 = fetch_cmds(cmds)
+    assert f1.len() == 1u64
+    assert host_str(cmds.host[f1[0]]).starts_with("PATCH\n/api/cards/3\n")
+    assert host_str(cmds.host[f1[0]]).contains("\"rank\"")
+
+    let s2 = s
+    s2.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }]
+        cards: [
+            todo.web.CardSummary { id: 1u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "A", rank: 10.0 }
+            todo.web.CardSummary { id: 2u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "B", rank: 20.0 }
+            todo.web.CardSummary { id: 3u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "C", rank: 30.0 }
+        ]
+    })
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .CardMoveDown(1u64), web.Event.empty(), mut c2)
+    match todo.web.snapshot_rank(s2, 1u64) {
+        .Some(v) => assert v == 25.0
+        .None => assert false
+    }
+}
+
+test "P2 Cmd+K palette filters and runs, ? opens shortcuts, theme toggle sets data-theme" {
+    let s = todo.web.State.new()
+    let ci = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut ci)
+    let kid = ci.host[2].req_id
+
+    // Ctrl+K opens the palette and focuses its input.
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("k", web.MOD_CTRL, false)), mut c1)
+    assert s.modal is .Some(.CmdK)
+    assert kind_payload(c1, web.CMD_FOCUS_SEL) == "#cmdk-input"
+
+    let total = todo.web.cmdk_all(s).len()
+    assert total >= 6u64
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .CmdKInput, web.Event.text(web.EVENT_INPUT, "toggle"), mut c2)
+    let res = todo.web.cmdk_results(s)
+    assert res.len() == 1u64
+    assert res[0].msg == .ToggleTheme
+    assert res[0].label == "Toggle theme"
+
+    todo.web.on(mut s, .CmdKInput, web.Event.text(web.EVENT_INPUT, "no-such-command"), mut c2)
+    assert todo.web.cmdk_results(s).len() == 0u64
+    todo.web.on(mut s, .CmdKInput, web.Event.text(web.EVENT_INPUT, "toggle"), mut c2)
+
+    // Running the selected command closes the palette and toggles the theme.
+    let cr = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CmdKRun(0u32), web.Event.empty(), mut cr)
+    assert s.modal is .None
+    assert s.theme == .Light
+    assert kind_payload(cr, web.CMD_SET_DOC_ATTR) == "data-theme\nlight"
+    assert kind_payload(cr, web.CMD_STORAGE_SET) == "theme\nlight"
+
+    // Direct toggle flips back to dark.
+    let ct = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .ToggleTheme, web.Event.empty(), mut ct)
+    assert s.theme == .Dark
+    assert kind_payload(ct, web.CMD_SET_DOC_ATTR) == "data-theme\ndark"
+
+    // `?` opens Shortcuts, Escape closes.
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("?", 0u32, false)), mut c3)
+    assert s.modal is .Some(.Shortcuts)
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("Escape", 0u32, false)), mut c4)
+    assert s.modal is .None
+}
+
+test "P2 auto-refresh skips while editing or modal open, reloads otherwise, visibility refreshes" {
+    let s = todo.web.State.new()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut c0)
+    let me_id = c0.host[0].req_id
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, me_id, r#"{"actor_id":"human:marvin","is_human":true}"#), mut c1)
+    assert s.auth == .Authed
+    // host: fetch inbox, fetch boards, timeout auto, timeout clock
+    let auto1 = c1.host[2].req_id
+
+    // Editing blocks the refresh.
+    let d = todo.web.DialogState.new(42u64)
+    d.editing = true
+    s.dialog = .Some(d)
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(auto1), mut c2)
+    assert fetch_cmds(c2).len() == 0u64
+    let auto2 = first_timeout_id(c2)
+    assert auto2 != 0u32
+
+    // An open modal blocks the refresh.
+    s.dialog = .None
+    s.modal = .Some(.Shortcuts)
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(auto2), mut c3)
+    assert fetch_cmds(c3).len() == 0u64
+    let auto3 = first_timeout_id(c3)
+
+    // Clear state: the next tick reloads the view.
+    s.modal = .None
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(auto3), mut c4)
+    let f4 = fetch_cmds(c4)
+    assert f4.len() >= 2u64
+    assert host_str(c4.host[f4[0]]).starts_with("GET\n/api/inbox\n")
+
+    // Tab returning from hidden refreshes and ticks the clock.
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Visibility(false), mut c5)
+    assert !s.tab_visible
+    let c6 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Visibility(true), mut c6)
+    assert s.tab_visible
+    assert fetch_cmds(c6).len() >= 2u64
+    assert has_kind(c6, web.CMD_CLOCK)
+
+    // Hidden tab does not refresh.
+    let c7 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Visibility(false), mut c7)
+    let c8 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Visibility(false), mut c8)
+    assert fetch_cmds(c8).len() == 0u64
+}
+
+test "P2 Inbox reply pre-fetches Morning Plate details and theme respects stored/media" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .Refresh, web.Event.empty(), mut cmds)
+    let f = fetch_cmds(cmds)
+    assert host_str(cmds.host[f[0]]).starts_with("GET\n/api/inbox\n")
+    let rid = cmds.host[f[0]].req_id
+    let inbox = r#"{"needs_human":[{"id":42,"title":"Needs"}],"morning_plate":[{"id":43,"title":"Slot 1","rank":1.0}],"agent_digest":[]}"#
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, rid, inbox), mut c2)
+    let f2 = fetch_cmds(c2)
+    let saw42 = false
+    let saw43 = false
+    for i in 0..f2.len() {
+        let p = host_str(c2.host[f2[i]])
+        if p.starts_with("GET\n/api/cards/42\n") { saw42 = true }
+        if p.starts_with("GET\n/api/cards/43\n") { saw43 = true }
+    }
+    assert saw42
+    assert saw43
+    assert has_kind(c2, web.CMD_SET_TITLE)
+
+    // Theme from media preference when not overridden, stored theme wins.
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let mid = 7u32
+    // Use an explicit media request id by registering via a fresh init.
+    let s2 = todo.web.State.new()
+    let ci = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s2, mut ci)
+    let media_id = ci.host[8].req_id
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, web.HostEvent.Media(media_id, false), mut c4)
+    assert s2.theme == .Light
+    assert kind_payload(c4, web.CMD_SET_DOC_ATTR) == "data-theme\nlight"
+
+    let s3 = todo.web.State.new()
+    let cj = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s3, mut cj)
+    let store_id = cj.host[7].req_id
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s3, web.HostEvent.Storage(store_id, "light"), mut c5)
+    assert s3.theme == .Light
+    assert s3.theme_overridden
+    assert kind_payload(c5, web.CMD_SET_DOC_ATTR) == "data-theme\nlight"
+    // A later media event does not override the stored preference.
+    let c6 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s3, web.HostEvent.Media(media_id, true), mut c6)
+    assert s3.theme == .Light
+    let _ = c3
+    let _ = mid
+}
+
+test "P2 inline quick-add opens focused, submits PUT by key and cancels" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.now_ms = 1000.0
+    s.snapshot = .Some(todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev" }
+        columns: [todo.web.Column { id: 2u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }]
+        cards: []
+    })
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .QuickAddOpen(0u32), web.Event.empty(), mut c1)
+    assert s.quick_add_col == .Some(0u32)
+    assert kind_payload(c1, web.CMD_FOCUS_SEL) == "#quick-add-input"
+    todo.web.on(mut s, .QuickAddInput, web.Event.text(web.EVENT_INPUT, "Quick task"), mut c1)
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .QuickAddSubmit, web.Event.empty(), mut c2)
+    assert s.quick_add_col is .None
+    let f2 = fetch_cmds(c2)
+    assert f2.len() == 1u64
+    let p = host_str(c2.host[f2[0]])
+    assert p.starts_with("PUT\n/api/boards/dev/cards/by-key/ui-1000-")
+    assert p.contains("\"title\":\"Quick task\"")
+    assert p.contains("\"column\":\"backlog\"")
+
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .QuickAddOpen(0u32), web.Event.empty(), mut c3)
+    todo.web.on(mut s, .QuickAddCancel, web.Event.empty(), mut c3)
+    assert s.quick_add_col is .None
+}
+
+test "P2 fix P1-1 can_auto_refresh blocks hidden tab and inline quick-add" {
+    let s = todo.web.State.new()
+    assert todo.web.can_auto_refresh(s)
+    s.tab_visible = false
+    assert !todo.web.can_auto_refresh(s)
+    s.tab_visible = true
+    s.quick_add_col = .Some(0u32)
+    assert !todo.web.can_auto_refresh(s)
+    s.quick_add_col = .None
+    s.pending_delete = .Some(todo.web.PendingDelete { card_id: 42u64, seq: 1u64, title: "x" })
+    assert !todo.web.can_auto_refresh(s)
+}
+
+test "P2 fix P1-2 stale timers after logout and re-login never re-arm" {
+    let s = todo.web.State.new()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut c0)
+    let me_id = c0.host[0].req_id
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, me_id, r#"{"actor_id":"human:marvin","is_human":true}"#), mut c1)
+    assert s.auth == .Authed
+    let auto1 = s.auto_timer_id
+    let clock1 = s.clock_timer_id
+    assert auto1 != 0u32
+    assert clock1 != 0u32
+
+    let cl = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .Logout, web.Event.empty(), mut cl)
+    let lf = fetch_cmds(cl)
+    assert lf.len() == 1u64
+    let logout_rid = cl.host[lf[0]].req_id
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, logout_rid, ""), mut c2)
+    assert s.auth == .Locked
+    assert s.auto_timer_id == 0u32
+    assert s.clock_timer_id == 0u32
+
+    let ci = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .LoginSubmit, web.Event.text(web.EVENT_SUBMIT, "token=tok"), mut ci)
+    let lif = fetch_cmds(ci)
+    assert lif.len() == 1u64
+    let login_rid = ci.host[lif[0]].req_id
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, login_rid, r#"{"actor_id":"human:marvin","is_human":true}"#), mut c3)
+    assert s.auth == .Authed
+    let auto2 = s.auto_timer_id
+    let clock2 = s.clock_timer_id
+    assert auto2 != 0u32
+    assert clock2 != 0u32
+    assert auto2 != auto1
+    assert clock2 != clock1
+
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(auto1), mut c4)
+    assert !has_kind(c4, web.CMD_TIMEOUT)
+    assert fetch_cmds(c4).len() == 0u64
+    assert s.auto_timer_id == auto2
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(clock1), mut c5)
+    assert !has_kind(c5, web.CMD_TIMEOUT)
+    assert !has_kind(c5, web.CMD_CLOCK)
+    assert s.clock_timer_id == clock2
+}
+
+test "P2 fix P1-3 logout and 401 clear pending delete; locked timer sends zero DELETE" {
+    let s = delete_state()
+    s.last_move = .Some(todo.web.LastMove { card_id: 42u64, prev_col_slug: "today", prev_col_kind: .Active })
+    s.step_rollback = .Some(todo.web.StepRollback { card_id: 42u64, steps: [] })
+    s.star_rollback = .Some(todo.web.StarRollback { card_id: 42u64, prev: true })
+    s.rank_rollback = .Some(todo.web.RankRollback { card_id: 42u64, prev_rank: 5.0 })
+    s.quick_add_col = .Some(0u32)
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .RequestDelete(42u64), web.Event.empty(), mut cmds)
+    let del_tid = last_timeout_id(cmds)
+    assert del_tid != 0u32
+    assert s.pending_delete is .Some(_)
+
+    let cl = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .Logout, web.Event.empty(), mut cl)
+    let lf = fetch_cmds(cl)
+    let logout_rid = cl.host[lf[0]].req_id
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, fit(200u32, logout_rid, ""), mut c2)
+    assert s.auth == .Locked
+    assert s.pending_delete is .None
+    assert s.last_move is .None
+    assert s.step_rollback is .None
+    assert s.star_rollback is .None
+    assert s.rank_rollback is .None
+    assert s.quick_add_col is .None
+    assert s.toast is .None
+    assert s.auto_timer_id == 0u32
+    assert s.clock_timer_id == 0u32
+    let cd = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.Timeout(del_tid), mut cd)
+    assert count_delete_fetches(cd) == 0u64
+    assert fetch_cmds(cd).len() == 0u64
+    assert s.pending_delete is .None
+
+    let s2 = delete_state()
+    s2.auto_timer_id = 77u32
+    s2.clock_timer_id = 88u32
+    s2.last_move = .Some(todo.web.LastMove { card_id: 42u64, prev_col_slug: "today", prev_col_kind: .Active })
+    s2.step_rollback = .Some(todo.web.StepRollback { card_id: 42u64, steps: [] })
+    s2.star_rollback = .Some(todo.web.StarRollback { card_id: 42u64, prev: true })
+    s2.rank_rollback = .Some(todo.web.RankRollback { card_id: 42u64, prev_rank: 5.0 })
+    s2.quick_add_col = .Some(0u32)
+    let cmds2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .RequestDelete(42u64), web.Event.empty(), mut cmds2)
+    let del_tid2 = last_timeout_id(cmds2)
+    let cr = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .Refresh, web.Event.empty(), mut cr)
+    let rf = fetch_cmds(cr)
+    let rid = cr.host[rf[0]].req_id
+    let c401 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, fit(401u32, rid, r#"{"code":"AuthFailed","message":"expired"}"#), mut c401)
+    assert s2.auth == .Locked
+    assert s2.pending_delete is .None
+    assert s2.last_move is .None
+    assert s2.step_rollback is .None
+    assert s2.star_rollback is .None
+    assert s2.rank_rollback is .None
+    assert s2.quick_add_col is .None
+    assert s2.toast is .None
+    assert s2.auto_timer_id == 0u32
+    assert s2.clock_timer_id == 0u32
+    let cd2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, web.HostEvent.Timeout(del_tid2), mut cd2)
+    assert count_delete_fetches(cd2) == 0u64
+    assert fetch_cmds(cd2).len() == 0u64
+}
+
+test "P2 fix P1-4 equal ranks break ties strictly on move up and down" {
+    let equal: Vec<f64> = [1000.0, 1000.0, 1000.0]
+    match todo.web.rank_after_move(equal.clone(), 2u64, true) {
+        .Some(v) => assert v < 1000.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(equal.clone(), 0u64, false) {
+        .Some(v) => assert v > 1000.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(equal.clone(), 1u64, true) {
+        .Some(v) => assert v < 1000.0
+        .None => assert false
+    }
+    match todo.web.rank_after_move(equal, 1u64, false) {
+        .Some(v) => assert v > 1000.0
+        .None => assert false
+    }
+}
+
+test "P2 fix P1-5 FetchErr rolls back optimistic CardMove and CardPatch" {
+    let s = move_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardDone(42u64), web.Event.empty(), mut cmds)
+    let moved = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert moved.column_slug == "done"
+    let rid = cmds.host[fetch_cmds(cmds)[0]].req_id
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.FetchErr(rid, "offline"), mut c2)
+    let back = todo.web.snapshot_card(s, 42u64) ?? todo.web.CardSummary {}
+    assert back.column_slug == "today"
+    assert back.column_kind == .Active
+    match s.toast {
+        .Some(t) => assert t.text.contains("offline")
+        .None => assert false
+    }
+    assert fetch_cmds(c2).len() >= 2u64
+
+    let sp = open_card_state()
+    let cp = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut sp, .ToggleStar(42u64), web.Event.empty(), mut cp)
+    assert !card_of(dlg(sp)).card.starred
+    let prid = cp.host[fetch_cmds(cp)[0]].req_id
+    let cp2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut sp, web.HostEvent.FetchErr(prid, "offline"), mut cp2)
+    assert card_of(dlg(sp)).card.starred
+    assert sp.star_rollback is .None
+    assert fetch_cmds(cp2).len() >= 1u64
+}
+
+test "P2 Cmd/Ctrl+Enter saves while editing, focus moves on edit/dialog open/close" {
+    let s = open_card_state()
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s, mut cmds)
+    let kid = cmds.host[2].req_id
+
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("e", 0u32, false)), mut c1)
+    assert dlg(s).editing
+    assert kind_payload(c1, web.CMD_FOCUS_SEL) == "#edit-title"
+
+    todo.web.on(mut s, .EditTitleInput, web.Event.text(web.EVENT_INPUT, "Call Ada L"), mut cmds)
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.WindowKey(kid, key("Enter", web.MOD_CTRL, true)), mut c2)
+    assert !dlg(s).editing
+    let f2 = fetch_cmds(c2)
+    assert f2.len() == 1u64
+    assert host_str(c2.host[f2[0]]).starts_with("PATCH\n/api/cards/42\n")
+
+    // OpenCard focuses the dialog title; CloseDialog focuses the card element.
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    let o = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .OpenCard(42u64), web.Event.empty(), mut o)
+    assert kind_payload(o, web.CMD_FOCUS_SEL) == "#dialog-title\n2"
+    let cl = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s2, .CloseDialog, web.Event.empty(), mut cl)
+    assert kind_payload(cl, web.CMD_FOCUS_SEL) == "#card-42"
+}
+
+// ── P3 view redesigns (Design System) ────────────────────────────────────────
+
+test "P3 shell renders skeleton, theme toggle, search, shortcuts and toast undo" {
+    let s = todo.web.State.new()
+    let html = render_state(s)
+    assert html.contains("data-shell=\"todo\"")
+    assert html.contains("ds-skeleton ds-skeleton--inbox")
+    assert !html.contains("Checking session")
+
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.actor = "human:marvin"
+    s2.theme = .Dark
+    s2.inbox = .Some(todo.web.InboxBriefing {})
+    s2.toast = .Some(todo.web.Toast {
+        kind: .Ok
+        text: "Deleted card"
+        action_label: .Some("Undo")
+        action_msg: .Some(todo.web.Msg.UndoLastMove)
+    })
+    let html2 = render_state(s2)
+    assert html2.contains("class=\"sidebar\"")
+    assert html2.contains("Search")
+    assert html2.contains("⌘K")
+    assert html2.contains("Shortcuts")
+    assert html2.contains("aria-label=\"Sign out\"")
+    assert html2.contains("Light")
+    assert html2.contains("ds-kbd")
+    assert html2.contains("Deleted card")
+    assert html2.contains("Undo")
+    assert html2.contains("Dismiss")
+    assert html2.contains("class=\"av\"")
+    assert_no_spa_anchors(html2)
+
+    let s3 = todo.web.State.new()
+    s3.auth = .Authed
+    s3.theme = .Light
+    s3.inbox = .Some(todo.web.InboxBriefing {})
+    let html3 = render_state(s3)
+    assert html3.contains("Dark")
+}
+
+test "P3 inbox renders teaching empty states and morning plate code preview with char count" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.inbox = .Some(todo.web.InboxBriefing {})
+    let html = render_state(s)
+    assert html.contains("ds-empty")
+    assert html.contains("Nothing needs you right now")
+    assert html.contains("Nothing plated yet")
+    assert html.contains("ds-progress")
+    assert html.contains("0/3")
+    assert_no_spa_anchors(html)
+
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.inbox = .Some(todo.web.InboxBriefing {
+        morning_plate: [todo.web.CardSummary { id: 43u64, board_slug: "morning-plate", column_slug: "today", column_kind: .Active, external_key: .Some("M-1"), title: "Slot one note", rank: 1.0 }]
+    })
+    s2.inbox_details = [todo.web.CardDetail {
+        card: todo.web.Card { id: 43u64, title: "Slot one note", body_md: "Intro\n\n```\nSend the email now.\n```\n" }
+        board_slug: "morning-plate"
+        column_slug: "today"
+        column_kind: .Active
+    }]
+    let html2 = render_state(s2)
+    assert html2.contains("plate-preview")
+    assert html2.contains("plate-preview__text")
+    assert html2.contains("Send the email now.")
+    assert html2.contains("19 chars")
+    assert html2.contains("Copy Note")
+    assert html2.contains("Done")
+    assert html2.contains("Not Now")
+    assert html2.contains("Replied")
+    assert_no_spa_anchors(html2)
+
+    s2.plate_copied_id = .Some(43u64)
+    let html3 = render_state(s2)
+    assert html3.contains("Copied ✓")
+    assert !html3.contains("Copy Note")
+}
+
+test "P3 board renders skeleton, error retry, WIP meter, collapsed rail, progressive actions and quick-add" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    let html = render_state(s)
+    assert html.contains("ds-skeleton ds-skeleton--board")
+    assert !html.contains("Loading board")
+
+    s.error = "network down"
+    let ehtml = render_state(s)
+    assert ehtml.contains("network down")
+    assert ehtml.contains("Retry")
+    s.error = ""
+
+    s.snapshot = .Some(full_snapshot())
+    s.filters.collapsed_cols = ["later"]
+    let bhtml = render_state(s)
+    assert bhtml.contains("column is-collapsed")
+    assert bhtml.contains("column__title")
+    assert bhtml.contains("column__count")
+    assert !bhtml.contains("card__actions")
+    assert !bhtml.contains("↑")
+    assert !bhtml.contains("↓")
+    assert !bhtml.contains("card__badges")
+    assert !bhtml.contains("Release")
+    assert bhtml.contains("claim-dot")
+    assert bhtml.contains("column__empty")
+    assert bhtml.contains("Drop a card here")
+    assert_no_spa_anchors(bhtml)
+
+    s.quick_add_col = .Some(0u32)
+    let qhtml = render_state(s)
+    assert qhtml.contains("quick-add")
+    assert qhtml.contains("id=\"quick-add-input\"")
+    s.quick_add_col = .None
+
+    let snap = full_snapshot()
+    snap.board.wip_limit = .Some(3u64)
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.route = .Board
+    s2.active_board_slug = "dev"
+    s2.snapshot = .Some(snap)
+    let whtml = render_state(s2)
+    assert whtml.contains("3/3")
+    assert whtml.contains("column__count is-at-cap")
+    assert !whtml.contains("ds-progress")
+}
+
+test "P3 dialog skeleton, assignee control, deps editor, color tag editor and one-click delete" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    let d = todo.web.DialogState.new(42u64)
+    d.loading = true
+    s.dialog = .Some(d)
+    let html = render_state(s)
+    assert html.contains("ds-skeleton ds-skeleton--dialog")
+    assert !html.contains("Loading card")
+
+    let full = full_dialog_state()
+    let fhtml = render_state(full)
+    assert fhtml.contains("dialog__deps-toggle")
+    assert fhtml.contains("meta-chip")
+    assert fhtml.contains("Blocked by #9")
+    assert !fhtml.contains("deps-editor")
+    assert !fhtml.contains("assignee-seg")
+    assert !fhtml.contains("Confirm delete")
+    assert fhtml.contains("Delete")
+    assert_no_spa_anchors(fhtml)
+
+    let opened = full_dialog_state()
+    opened.dialog = match opened.dialog {
+        .Some(d) => {
+            let d2 = d
+            d2.deps_open = true
+            .Some(d2)
+        }
+        .None => .None
+    }
+    let ohtml = render_state(opened)
+    assert ohtml.contains("assignee-seg")
+    assert ohtml.contains("assignee-seg__btn")
+    assert ohtml.contains("deps-editor")
+    assert ohtml.contains("Add blocker #id")
+    assert ohtml.contains("Blocked by #9 ×")
+    assert ohtml.contains("Quick add")
+    assert ohtml.contains("Release")
+    assert_no_spa_anchors(ohtml)
+
+    let ed = full_dialog_state()
+    ed.dialog = match ed.dialog {
+        .Some(d) => {
+            let d2 = d
+            d2.editing = true
+            d2.edit_tags_list = [todo.web.Tag { name: "outreach", color: "blue" }]
+            .Some(d2)
+        }
+        .None => .None
+    }
+    let ehtml = render_state(ed)
+    assert ehtml.contains("tag-swatch")
+    assert ehtml.contains("data-color=\"blue\"")
+    assert ehtml.contains("id=\"edit-tag-input\"")
+    assert ehtml.contains("Remove tag outreach")
+    assert ehtml.contains("Today")
+    assert ehtml.contains("Tomorrow")
+}
+
+test "P3 modals render cmdk palette, shortcuts reference and new-card due presets" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.modal = .Some(.CmdK)
+    s.cmdk_query = "toggle"
+    let html = render_state(s)
+    assert html.contains("class=\"cmdk\"")
+    assert html.contains("cmdk-backdrop")
+    assert html.contains("id=\"cmdk-input\"")
+    assert html.contains("cmdk__item is-active")
+    assert html.contains("Toggle theme")
+    assert html.contains("cmdk__hint")
+    assert_no_spa_anchors(html)
+
+    s.cmdk_query = ""
+    let all_html = render_state(s)
+    assert all_html.contains("Go to Inbox")
+    assert all_html.contains("New card")
+    assert all_html.contains("Keyboard shortcuts")
+
+    let sc = todo.web.State.new()
+    sc.auth = .Authed
+    sc.snapshot = .Some(full_snapshot())
+    sc.modal = .Some(.CmdK)
+    sc.cmdk_query = "normal"
+    let ch = render_state(sc)
+    assert ch.contains("Open card Normal task")
+
+    s.modal = .Some(.Shortcuts)
+    let sh = render_state(s)
+    assert sh.contains("Keyboard Shortcuts")
+    assert sh.contains("Global")
+    assert sh.contains("Board")
+    assert sh.contains("Card Dialog")
+    assert sh.contains("shortcuts__grid")
+    assert sh.contains("shortcuts__row")
+    assert sh.contains("ds-kbd")
+    assert_no_spa_anchors(sh)
+
+    s.modal = .Some(.NewCard(todo.web.NewCardForm { title: "T", body_md: "", column: "backlog", external_key: "", due_at: "", starred: false, assignee_kind: .Agent }))
+    let nh = render_state(s)
+    assert nh.contains("Assignee")
+    assert nh.contains("Any")
+    assert nh.contains("Human")
+    assert nh.contains("Agent")
+    assert nh.contains("Today")
+    assert nh.contains("Tomorrow")
+    assert nh.contains("+4d")
+    assert nh.contains("ds-btn--primary")
+    assert nh.contains("type=\"submit\"")
+    assert_no_spa_anchors(nh)
+}
+
+test "P3 NewCardDuePreset fills the due field and PlateCopy marks Copied" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.now_ms = 1798538400000.0
+    let cmds = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s, .OpenNewCard, web.Event.empty(), mut cmds)
+    todo.web.on(mut s, .NewCardDuePreset(1i32), web.Event.empty(), mut cmds)
+    assert modal_new_card(s).due_at == "2026-12-30T18:00:00+05:30"
+    todo.web.on(mut s, .NewCardDuePreset(-1i32), web.Event.empty(), mut cmds)
+    assert modal_new_card(s).due_at == ""
+
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.route = .Inbox
+    s2.inbox = .Some(todo.web.InboxBriefing {
+        morning_plate: [todo.web.CardSummary { id: 77u64, board_slug: "morning-plate", column_slug: "today", column_kind: .Active, title: "Slot 1" }]
+    })
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .PlateCopy(77u64), web.Event.empty(), mut c1)
+    let rid = c1.host[0].req_id
+    let det = todo.web.CardDetail {
+        card: todo.web.Card { id: 77u64, title: "Slot 1", body_md: "```\nSend the email now.\n```" }
+        board_slug: "morning-plate"
+        column_slug: "today"
+        column_kind: .Active
+    }
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, fit(200u32, rid, std.json.encode(det)), mut c2)
+    assert s2.plate_copied_id == .Some(77u64)
+}
+
+test "R1 keyed reconciliation covers columns, cards, rows, nav and inbox" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(full_snapshot())
+    s.boards = [todo.web.BoardSummary {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Default }
+        columns: [todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active }]
+        open_count: 3u64
+    }]
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v)
+    assert view_has_key(v, "col-backlog")
+    assert view_has_key(v, "col-later")
+    assert view_has_key(v, "col-done")
+    assert view_has_key(v, "card-2")
+    assert view_has_key(v, "nav-inbox")
+    assert view_has_key(v, "nav-dev")
+
+    s.filters.collapsed_cols = ["later"]
+    s.quick_add_col = .Some(0u32)
+    let v2 = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v2)
+    assert view_has_key(v2, "col-later")
+    assert view_has_key(v2, "quick-add-0")
+    let v2h = v2.render_html(.Static)
+    assert v2h.contains("column is-collapsed")
+    assert !v2h.contains("column__rail")
+
+    s.view_mode = .List
+    let v3 = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v3)
+    assert view_has_key(v3, "row-2")
+    assert view_has_key(v3, "row-3")
+
+    let si = todo.web.State.new()
+    si.auth = .Authed
+    si.route = .Inbox
+    si.inbox = .Some(todo.web.InboxBriefing {
+        needs_human: [todo.web.CardSummary { id: 42u64, title: "Approve outreach", needs_human: true }]
+        morning_plate: [todo.web.CardSummary { id: 43u64, title: "Slot one note", rank: 1.0 }]
+        agent_digest: [todo.web.InboxDigestItem { actor: "agent:x" }]
+    })
+    let v4 = web.View.new<todo.web.Msg>()
+    todo.web.draw(si, mut v4)
+    assert view_has_key(v4, "inbox-42")
+    assert view_has_key(v4, "inbox-43")
+    assert view_has_key(v4, "inbox-digest-0")
+}
+
+test "R1 board cards are quiet and empty columns do not duplicate add buttons" {
+    let snap = todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Default }
+        columns: [todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }]
+        cards: [
+            todo.web.CardSummary {
+                id: 5u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active,
+                title: "Plain card", rank: 1.0
+            }
+        ]
+    }
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(snap)
+    let html = render_state(s)
+    assert html.contains("id=\"col-backlog\"")
+    assert html.contains("id=\"card-5\"")
+    assert html.contains("column__head")
+    assert html.contains("column__actions")
+    assert html.contains("Add card to Backlog")
+    assert html.contains("card__topmain")
+    assert html.contains("card__iconbtn card__iconbtn--star")
+    assert html.contains("card__iconbtn card__iconbtn--done")
+    assert !html.contains("card__meta")
+    assert !html.contains("card__badges")
+    assert !html.contains("card__actions")
+    assert !html.contains("ds-progress")
+    assert_no_spa_anchors(html)
+
+    let empty = todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Default }
+        columns: [todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }]
+        cards: []
+    }
+    let s2 = todo.web.State.new()
+    s2.auth = .Authed
+    s2.route = .Board
+    s2.active_board_slug = "dev"
+    s2.snapshot = .Some(empty)
+    let eh = render_state(s2)
+    assert eh.contains("column__empty")
+    assert eh.contains("Drop a card here")
+    assert std.text.count(eh, "+ Add card") == 1u64
+    assert !eh.contains("column__foot")
+    assert !eh.contains("card__actions")
+    assert_no_spa_anchors(eh)
+}
+
+
+// ── R2 pointer drag-and-drop ────────────────────────────────────────────────
+
+priv fn drag_snapshot() -> todo.web.BoardSnapshot {
+    todo.web.BoardSnapshot {
+        board: todo.web.Board { id: 1u64, slug: "dev", title: "Dev", policy: .Default }
+        columns: [
+            todo.web.Column { id: 10u64, board_id: 1u64, slug: "backlog", title: "Backlog", kind: .Active, is_default: true }
+            todo.web.Column { id: 11u64, board_id: 1u64, slug: "doing", title: "Doing", kind: .InProgress }
+            todo.web.Column { id: 12u64, board_id: 1u64, slug: "done", title: "Done", kind: .Done }
+        ]
+        cards: [
+            todo.web.CardSummary { id: 1u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "One", rank: 1000.0 }
+            todo.web.CardSummary { id: 2u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "Two", rank: 2000.0 }
+            todo.web.CardSummary { id: 3u64, board_slug: "dev", column_slug: "backlog", column_kind: .Active, title: "Three", rank: 3000.0 }
+            todo.web.CardSummary { id: 4u64, board_slug: "dev", column_slug: "doing", column_kind: .InProgress, title: "Four", rank: 1000.0 }
+        ]
+    }
+}
+
+priv fn drag_state() -> todo.web.State {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.route = .Board
+    s.active_board_slug = "dev"
+    s.snapshot = .Some(drag_snapshot())
+    s
+}
+
+priv fn pev(kind: u8, x: f64, y: f64, cx: f64, cy: f64, w: f64, h: f64, pid: u32, buttons: u32) -> web.Event {
+    web.Event.text(kind, "${x},${y},${cx},${cy},${w},${h},${pid},${buttons},0")
+}
+
+priv fn has_cmd_containing(cmds: web.Cmds<todo.web.Msg>, kind: u8, needle: str) -> bool {
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == kind && host_str(cmds.host[i]).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn has_fetch_move(cmds: web.Cmds<todo.web.Msg>, id: u64) -> bool {
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_FETCH_EX {
+            let p = host_str(cmds.host[i])
+            if p.starts_with("POST\n/api/cards/${id}/move\n") { return true }
+        }
+    }
+    false
+}
+
+test "R2 MeasureAll parses valid rect lines and skips empty/malformed lines" {
+    let s = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 10.0, 10.0, 100.0, 100.0, 300.0, 80.0, 5u32, 1u32), mut c0)
+    assert s.drag_card_id == .Some(1u64)
+    let cols_rid = 0u32
+    let cards_rid = 0u32
+    for i in 0..c0.host.len() {
+        if c0.host[i].kind == web.CMD_MEASURE_ALL {
+            let sel = host_str(c0.host[i])
+            if sel == ".column" { cols_rid = c0.host[i].req_id }
+            if sel == ".card" { cards_rid = c0.host[i].req_id }
+        }
+    }
+    assert cols_rid != 0u32
+    assert cards_rid != 0u32
+    let n1 = web.Cmds.new<todo.web.Msg>()
+    let d1 = todo.web.notify(mut s, web.HostEvent.MeasureAll(cols_rid, "10,20,300,500,col-backlog\n\n20,30,300,500,col-doing\nbad line\n1,2,3\nx,y,z,w,col-bad\n40,50,60,70,"), mut n1)
+    assert d1
+    assert s.drag_col_rects.len() == 2u64
+    assert s.drag_col_rects[0].id == "col-backlog"
+    assert s.drag_col_rects[0].left == 10.0
+    assert s.drag_col_rects[1].top == 30.0
+    assert s.drag_col_rects[1].width == 300.0
+    assert s.drag_col_rects[1].height == 500.0
+    let n2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s, web.HostEvent.MeasureAll(cards_rid, "5,6,290,80,card-1\n7,8,290,80,card-2"), mut n2)
+    assert s.drag_card_rects.len() == 2u64
+    assert s.drag_card_rects[1].id == "card-2"
+
+    let s2 = drag_state()
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 10.0, 10.0, 100.0, 100.0, 300.0, 80.0, 5u32, 1u32), mut c2)
+    let rid2 = 0u32
+    for i in 0..c2.host.len() {
+        if c2.host[i].kind == web.CMD_MEASURE_ALL { rid2 = c2.host[i].req_id }
+    }
+    todo.web.clear_drag(mut s2)
+    let n3 = web.Cmds.new<todo.web.Msg>()
+    let d3 = todo.web.notify(mut s2, web.HostEvent.MeasureAll(rid2, "1,2,3,4,col-backlog"), mut n3)
+    assert !d3
+    assert s2.drag_col_rects.len() == 0u64
+}
+
+test "R2 pointer down + sub-6px move opens dialog on pointer up and releases capture" {
+    let s = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 10.0, 10.0, 100.0, 100.0, 300.0, 80.0, 7u32, 1u32), mut c0)
+    assert s.drag_card_id == .Some(1u64)
+    assert has_cmd_containing(c0, web.CMD_POINTER_CAPTURE_SEL, "#card-1\n7\n1")
+    assert has_cmd_containing(c0, web.CMD_MEASURE_ALL, ".column")
+    assert has_cmd_containing(c0, web.CMD_MEASURE_ALL, ".card")
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let moved = todo.web.on(mut s, .CardPointerMove, pev(web.EVENT_POINTER_MOVE, 12.0, 12.0, 102.0, 102.0, 300.0, 80.0, 7u32, 1u32), mut c1)
+    assert !moved
+    assert !s.drag_active
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let up = todo.web.on(mut s, .CardPointerUp, pev(web.EVENT_POINTER_UP, 12.0, 12.0, 102.0, 102.0, 300.0, 80.0, 7u32, 0u32), mut c2)
+    assert up
+    assert s.drag_card_id == .None
+    assert s.drag_active == false
+    match s.dialog {
+        .Some(d) => assert d.card_id == 1u64
+        .None => assert false
+    }
+    assert has_cmd_containing(c2, web.CMD_POINTER_CAPTURE_SEL, "#card-1\n7\n0")
+    assert !has_fetch_move(c2, 1u64)
+}
+
+test "R2 drag across columns optimistically moves and suppresses trailing click" {
+    let s = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerDown(2u64), pev(web.EVENT_POINTER_DOWN, 20.0, 20.0, 200.0, 200.0, 300.0, 80.0, 3u32, 1u32), mut c0)
+    s.drag_col_rects = [
+        todo.web.DragRect { id: "col-backlog", left: 0.0, top: 0.0, width: 300.0, height: 500.0 }
+        todo.web.DragRect { id: "col-doing", left: 316.0, top: 0.0, width: 300.0, height: 500.0 }
+    ]
+    s.drag_card_rects = [todo.web.DragRect { id: "card-4", left: 320.0, top: 100.0, width: 290.0, height: 80.0 }]
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let moved = todo.web.on(mut s, .CardPointerMove, pev(web.EVENT_POINTER_MOVE, 10.0, 10.0, 400.0, 50.0, 300.0, 80.0, 3u32, 1u32), mut c1)
+    assert moved
+    assert s.drag_active
+    assert s.drag_over_col == "doing"
+    assert s.drag_insert_idx == 0i32
+    assert c1.prevent_def
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let up = todo.web.on(mut s, .CardPointerUp, pev(web.EVENT_POINTER_UP, 10.0, 10.0, 400.0, 50.0, 300.0, 80.0, 3u32, 0u32), mut c2)
+    assert up
+    assert s.drag_card_id == .None
+    assert s.drag_suppress_card_id == .Some(2u64)
+    assert s.drag_suppress_click
+    let card2 = todo.web.snapshot_card(s, 2u64)
+    match card2 {
+        .Some(c) => {
+            assert c.column_slug == "doing"
+            assert c.rank == 0.0
+        }
+        .None => assert false
+    }
+    assert has_cmd_containing(c2, web.CMD_POINTER_CAPTURE_SEL, "#card-2\n3\n0")
+    assert has_fetch_move(c2, 2u64)
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let opened = todo.web.on(mut s, .OpenCard(2u64), web.Event.empty(), mut c3)
+    assert !opened
+    assert s.dialog is .None
+    assert c3.host.len() == 0u64
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    let opened_other = todo.web.on(mut s, .OpenCard(1u64), web.Event.empty(), mut c4)
+    assert opened_other
+    match s.dialog {
+        .Some(d) => assert d.card_id == 1u64
+        .None => assert false
+    }
+}
+
+test "R2 intra-column drag computes midpoint rank and updates sorted order" {
+    let s = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 20.0, 20.0, 50.0, 50.0, 300.0, 80.0, 4u32, 1u32), mut c0)
+    s.drag_col_rects = [todo.web.DragRect { id: "col-backlog", left: 0.0, top: 0.0, width: 300.0, height: 500.0 }]
+    s.drag_card_rects = [
+        todo.web.DragRect { id: "card-2", left: 0.0, top: 100.0, width: 290.0, height: 80.0 }
+        todo.web.DragRect { id: "card-3", left: 0.0, top: 200.0, width: 290.0, height: 80.0 }
+    ]
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let moved = todo.web.on(mut s, .CardPointerMove, pev(web.EVENT_POINTER_MOVE, 20.0, 20.0, 100.0, 180.0, 300.0, 80.0, 4u32, 1u32), mut c1)
+    assert moved
+    assert s.drag_over_col == "backlog"
+    assert s.drag_insert_idx == 1i32
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let up = todo.web.on(mut s, .CardPointerUp, pev(web.EVENT_POINTER_UP, 20.0, 20.0, 100.0, 180.0, 300.0, 80.0, 4u32, 0u32), mut c2)
+    assert up
+    let card1 = todo.web.snapshot_card(s, 1u64)
+    match card1 {
+        .Some(c) => {
+            assert c.column_slug == "backlog"
+            assert c.rank == 2500.0
+        }
+        .None => assert false
+    }
+    assert has_fetch_move(c2, 1u64)
+    let order = todo.web.sorted_column_cards(s, "backlog".clone())
+    assert order.len() == 3u64
+    match s.snapshot {
+        .Some(snap) => {
+            assert snap.cards[order[0]].id == 2u64
+            assert snap.cards[order[1]].id == 1u64
+            assert snap.cards[order[2]].id == 3u64
+        }
+        .None => assert false
+    }
+}
+
+test "R2 pointer cancel releases capture and clears drag without mutating cards" {
+    let s = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 20.0, 20.0, 50.0, 50.0, 300.0, 80.0, 8u32, 1u32), mut c0)
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .CardPointerMove, pev(web.EVENT_POINTER_MOVE, 20.0, 20.0, 120.0, 120.0, 300.0, 80.0, 8u32, 1u32), mut c1)
+    assert s.drag_active
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let canceled = todo.web.on(mut s, .CardPointerCancel, pev(web.EVENT_POINTER_CANCEL, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8u32, 0u32), mut c2)
+    assert canceled
+    assert s.drag_card_id == .None
+    assert s.drag_active == false
+    assert s.drag_col_rects.len() == 0u64
+    assert has_cmd_containing(c2, web.CMD_POINTER_CAPTURE_SEL, "#card-1\n8\n0")
+    assert !has_fetch_move(c2, 1u64)
+    let card1 = todo.web.snapshot_card(s, 1u64)
+    match card1 {
+        .Some(c) => {
+            assert c.column_slug == "backlog"
+            assert c.rank == 1000.0
+        }
+        .None => assert false
+    }
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    assert !todo.web.on(mut s, .CardPointerCancel, web.Event.empty(), mut c3)
+    assert c3.host.len() == 0u64
+}
+
+test "R2 board cards wire drag handlers and inner star/done buttons block drag start" {
+    let s = drag_state()
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v)
+    let noop_downs = 0u64
+    let card_downs = 0u64
+    let card_moves = 0u64
+    let card_ups = 0u64
+    let card_cancels = 0u64
+    let card_lost = 0u64
+    let card_keys = 0u64
+    for i in 0..v.bindings.len() {
+        let kind = v.bindings[i].kind
+        let m = v.bindings[i].msg
+        match m {
+            todo.web.Msg.Noop => {
+                if kind == web.EVENT_POINTER_DOWN { noop_downs += 1u64 }
+            }
+            todo.web.Msg.CardPointerDown(_) => { if kind == web.EVENT_POINTER_DOWN { card_downs += 1u64 } }
+            todo.web.Msg.CardPointerMove => { if kind == web.EVENT_POINTER_MOVE { card_moves += 1u64 } }
+            todo.web.Msg.CardPointerUp => { if kind == web.EVENT_POINTER_UP { card_ups += 1u64 } }
+            todo.web.Msg.CardPointerCancel => {
+                if kind == web.EVENT_POINTER_CANCEL { card_cancels += 1u64 }
+                if kind == web.EVENT_LOST_POINTER_CAPTURE { card_lost += 1u64 }
+            }
+            todo.web.Msg.CardKeyDown(_) => { if kind == web.EVENT_KEYDOWN { card_keys += 1u64 } }
+            _ => ()
+        }
+    }
+    assert noop_downs == 8u64
+    assert card_downs == 4u64
+    assert card_moves == 4u64
+    assert card_ups == 4u64
+    assert card_cancels == 4u64
+    assert card_lost == 4u64
+    assert card_keys == 4u64
+    let html = v.render_html(.Static)
+    assert html.contains("aria-roledescription=\"draggable card\"")
+    assert html.contains("tabindex=\"0\"")
+}
+
+test "R2 auto-refresh is paused while a drag is active" {
+    let s = drag_state()
+    s.tab_visible = true
+    assert todo.web.can_auto_refresh(s)
+    s.drag_card_id = .Some(1u64)
+    assert !todo.web.can_auto_refresh(s)
+    let s2 = drag_state()
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .CardPointerDown(1u64), pev(web.EVENT_POINTER_DOWN, 10.0, 10.0, 100.0, 100.0, 300.0, 80.0, 1u32, 1u32), mut c0)
+    assert !todo.web.can_auto_refresh(s2)
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s2, .CardPointerCancel, web.Event.empty(), mut c1)
+    assert todo.web.can_auto_refresh(s2)
+}
+
+test "F1 mobile switcher toggles, renders its menu, and closes on nav and Escape" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    let c0 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .ToggleMobileSwitcher, web.Event.empty(), mut c0)
+    assert s.mobile_switcher_open
+    let v = web.View.new<todo.web.Msg>()
+    todo.web.draw(s, mut v)
+    let html = v.render_html(.Static)
+    assert html.contains("switcher__btn")
+    assert html.contains("switcher__menu")
+    assert html.contains("switcher__item")
+    let c1 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .ToggleMobileSwitcher, web.Event.empty(), mut c1)
+    assert !s.mobile_switcher_open
+    let c2 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .ToggleMobileSwitcher, web.Event.empty(), mut c2)
+    assert s.mobile_switcher_open
+    let c3 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.on(mut s, .GoInbox, web.Event.empty(), mut c3)
+    assert !s.mobile_switcher_open
+
+    let s2 = todo.web.State.new()
+    let ci = web.Cmds.new<todo.web.Msg>()
+    todo.web.init(mut s2, mut ci)
+    let kid = ci.host[2].req_id
+    let c4 = web.Cmds.new<todo.web.Msg>()
+    todo.web.on(mut s2, .ToggleMobileSwitcher, web.Event.empty(), mut c4)
+    assert s2.mobile_switcher_open
+    let c5 = web.Cmds.new<todo.web.Msg>()
+    let _ = todo.web.notify(mut s2, web.HostEvent.WindowKey(kid, key("Escape", 0u32, false)), mut c5)
+    assert !s2.mobile_switcher_open
+}
+
+test "F3 Fizzy CardDialog renders accent bar, move list, chat bubbles and action footers" {
+    let s = full_dialog_state()
+    let html = render_state(s)
+    assert html.contains("dialog__accent-bar")
+    assert html.contains("dialog__board-badge")
+    assert html.contains("dialog__eyebrow")
+    assert html.contains("dialog__close")
+    assert html.contains("dialog__title")
+    assert html.contains("dialog__meta-strip")
+    assert html.contains("meta-avatar")
+    assert html.contains("description-frame typeset-card")
+    assert html.contains("code-block__pre")
+    assert html.contains("dialog__section-head")
+    assert html.contains("dialog__steps")
+    assert html.contains("dialog__move-section")
+    assert html.contains("dialog__move-row is-current")
+    assert html.contains("dialog__move-input")
+    assert html.contains("dialog__deps-toggle")
+    assert html.contains("comment__avatar")
+    assert html.contains("comment__bubble")
+    assert html.contains("comment-composer")
+    assert html.contains("dialog__footer")
+    assert html.contains("abtn--done is-active")
+    assert html.contains("abtn--star is-on")
+    assert html.contains("abtn--delete")
+    assert html.contains("dialog__mfooter")
+    assert html.contains("mfoot-btn")
+    assert html.contains("mfoot-btn--done")
+    assert_no_spa_anchors(html)
+}
+
+test "F3 search palette renders input row, Fizzy rows and kbd footer" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.modal = .Some(.CmdK)
+    let html = render_state(s)
+    assert html.contains("cmdk-backdrop")
+    assert html.contains("class=\"cmdk\"")
+    assert html.contains("cmdk__inputrow")
+    assert html.contains("id=\"cmdk-input\"")
+    assert html.contains("cmdk__item")
+    assert html.contains("cmdk__item-label")
+    assert html.contains("cmdk__footer")
+    assert html.contains("cmdk__footer-hint")
+    assert html.contains("↑ ↓ navigate")
+    assert html.contains("↵ open")
+    assert html.contains("esc close")
+    assert_no_spa_anchors(html)
+}
+
+test "F3 add modals render fixed close X, title and right-aligned actions; toast markup" {
+    let s = todo.web.State.new()
+    s.auth = .Authed
+    s.actor = "human:marvin"
+    s.modal = .Some(.NewCard(todo.web.NewCardForm { title: "T", body_md: "", column: "", external_key: "", due_at: "", starred: false, assignee_kind: .Any }))
+    let html = render_state(s)
+    assert html.contains("modal__close")
+    assert html.contains("modal__title")
+    assert html.contains("modal__actions")
+    assert html.contains("Save card")
+    assert_no_spa_anchors(html)
+
+    s.modal = .Some(.Shortcuts)
+    let sh = render_state(s)
+    assert sh.contains("modal modal--shortcuts")
+    assert sh.contains("modal__close")
+    assert sh.contains("Keyboard Shortcuts")
+    assert_no_spa_anchors(sh)
+
+    let st = todo.web.State.new()
+    st.auth = .Authed
+    st.actor = "human:marvin"
+    st.inbox = .Some(todo.web.InboxBriefing {})
+    st.toast = .Some(todo.web.Toast {
+        kind: .Ok
+        text: "Deleted card"
+        action_label: .Some("Undo")
+        action_msg: .Some(todo.web.Msg.UndoLastMove)
+    })
+    let th = render_state(st)
+    assert th.contains("toast is-ok")
+    assert th.contains("Deleted card")
+    assert th.contains("Undo")
+    assert th.contains("Dismiss")
+    assert_no_spa_anchors(th)
+}

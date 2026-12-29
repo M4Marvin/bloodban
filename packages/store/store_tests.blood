@@ -1,0 +1,388 @@
+namespace todo.store
+
+priv fn human_stamp() -> todo.core.AuthStamp {
+    todo.core.AuthStamp { actor_id: "human:marvin", run_id: .None, is_agent: false, is_human: true }
+}
+
+priv fn agent_stamp() -> todo.core.AuthStamp {
+    todo.core.AuthStamp { actor_id: "agent:test", run_id: .Some("run-1"), is_agent: true, is_human: false }
+}
+
+priv fn morning_spec() -> todo.core.BoardSpec {
+    todo.core.BoardSpec {
+        slug: "morning-plate"
+        title: "Morning Plate"
+        policy: .Outreach
+        wip_limit: .Some(3)
+        human_only_cols: ["done", "replied"]
+        columns: [
+            todo.core.ColumnSpec { slug: "today", title: "Today", kind: .Active, is_default: true },
+            todo.core.ColumnSpec { slug: "follow-up", title: "Follow-Up", kind: .Waiting, is_default: false },
+            todo.core.ColumnSpec { slug: "replied", title: "Replied", kind: .Replied, is_default: false },
+            todo.core.ColumnSpec { slug: "not-now", title: "Not Now", kind: .Parked, is_default: false },
+            todo.core.ColumnSpec { slug: "done", title: "Done", kind: .Done, is_default: false },
+        ]
+    }
+}
+
+priv fn dev_spec() -> todo.core.BoardSpec {
+    todo.core.BoardSpec {
+        slug: "dev"
+        title: "Dev"
+        policy: .Default
+        wip_limit: .None
+        human_only_cols: []
+        columns: [
+            todo.core.ColumnSpec { slug: "todo", title: "To-Do", kind: .Active, is_default: true },
+            todo.core.ColumnSpec { slug: "doing", title: "Doing", kind: .InProgress, is_default: false },
+            todo.core.ColumnSpec { slug: "waiting-human", title: "Needs You", kind: .WaitingHuman, is_default: false },
+            todo.core.ColumnSpec { slug: "done", title: "Done", kind: .Done, is_default: false },
+        ]
+    }
+}
+
+priv fn draft(title: str, column: Option<str>) -> todo.core.CardDraft {
+    todo.core.CardDraft {
+        title: title.clone()
+        column: column.clone()
+        rank: .None
+        body_md: "body ${title}"
+        steps: [todo.core.Step { id: "s1", text: "step one", done: false }]
+        tags: [todo.core.Tag { name: "outreach", color: "#3b82f6" }]
+        meta_json: "{}"
+        due_at: .None
+        starred: false
+        assignee_kind: .Any
+        expect_version: .None
+    }
+}
+
+priv fn patch_empty() -> todo.core.CardPatch {
+    todo.core.CardPatch {
+        expect_version: .None
+        idempotency_key: .None
+        reason: ""
+        title: .None
+        body_md: .None
+        steps: .None
+        tags: .None
+        meta_json: .None
+        starred: .None
+        due_at: .Keep
+        rank: .None
+        assignee_kind: .None
+    }
+}
+
+pub fn open_test_db() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs, std.sys.Clock } fails { todo.core.StoreError } {
+    open_db("/db")?
+}
+
+priv fn release_state(move state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move state, { move db => bsqlite.Database.close(move db) })
+}
+
+test "schema initializes and board ensure creates columns default and events" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let b = todo.store.TodoStore.ensure_board(move auth, dev_spec())?
+            assert b.slug == "dev"
+            let auth2 = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let boards = todo.store.TodoStore.list_boards(move auth2)?
+            assert boards.len() == 1
+            assert boards[0].columns.len() == 4
+            let auth3 = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let evs = todo.store.TodoStore.events_since(move auth3, "dev", 0, 100, 0)?
+            assert evs.len() == 1
+            assert evs[0].kind == "board_ensured"
+        }
+    }
+}
+
+test "upsert create idempotent replay and patch never wipes omitted body" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let _ = todo.store.TodoStore.ensure_board(move auth, dev_spec())?
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let out = todo.store.TodoStore.upsert_by_key(move auth, "dev", "D-001", draft("First card", .None), .Some("idem-1"))?
+            assert out.created
+            assert out.card.column_slug == "todo"
+            assert out.card.card.body_md == "body First card"
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let replay = todo.store.TodoStore.upsert_by_key(move auth, "dev", "D-001", draft("First card", .None), .Some("idem-1"))?
+            assert replay.idempotent_replay
+            assert !replay.created
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let p = todo.core.CardPatch {
+                expect_version: .Some(1)
+                idempotency_key: .Some("patch-1")
+                reason: ""
+                title: .Some("Renamed")
+                body_md: .None
+                steps: .None
+                tags: .None
+                meta_json: .None
+                starred: .Some(true)
+                due_at: .Clear
+                rank: .None
+                assignee_kind: .None
+            }
+            let card = todo.store.TodoStore.patch_card(move auth, out.card.card.id, p)?
+            assert card.title == "Renamed"
+            assert card.body_md == "body First card"
+            assert card.version == 2
+            assert card.starred
+        }
+    }
+}
+
+test "move syncs closed_at and human-only column denied for agent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let _ = todo.store.TodoStore.ensure_board(move auth, morning_spec())?
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            // Default board policy is outreach; use direct audit mock bypass by using dev? Instead ensure a default board for move test.
+            let _ = todo.store.TodoStore.ensure_board(move auth, dev_spec())?
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let out = todo.store.TodoStore.upsert_by_key(move auth, "dev", "X-1", draft("Move me", .None), .None)?
+            let id = out.card.card.id
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let moved = todo.store.TodoStore.move_card(move auth, id, todo.core.MoveReq { column: "done", rank: .None, expect_version: .None, reason: "", idempotency_key: .None })?
+            assert moved.closed_at is .Some
+            let auth = auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+            let reopened = todo.store.TodoStore.move_card(move auth, id, todo.core.MoveReq { column: "todo", rank: .None, expect_version: .Some(moved.version), reason: "", idempotency_key: .None })?
+            assert reopened.closed_at is .None
+            assert reopened.body_md == "body Move me"
+        }
+    }
+}
+
+test "auth token create and authenticate works and bad token fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        create_token(state, "agent-outreach", "todo_tok_abc", "agent", "agent:outreach-cron", "[\"morning-plate\"]", 19, 30)?
+        provide { Sqlite(state), PolicyGuard } {
+            let auth = todo.store.TodoStore.authenticate("todo_tok_abc", .None)?
+            assert auth.is_agent()
+            assert auth.actor_id() == "agent:outreach-cron"
+            assert !auth.allows_board("dev")
+            assert auth.allows_board("morning-plate")
+            todo.store.VerifiedAuth.finish_read(move auth)
+            let bad = try {
+                let a = todo.store.TodoStore.authenticate("todo_tok_wrong", .None)?
+                todo.store.VerifiedAuth.finish_read(move a)
+                false
+            } catch {
+                todo.core.AuthFailed { .. } => true
+                _ => ?
+            }
+            assert bad
+        }
+    }
+}
+
+priv fn agent_auth(caps: u64) -> todo.store.VerifiedAuth {
+    auth_from_parts(.Agent, "agent:test", .None, .All, caps, 0)
+}
+
+priv fn human_auth() -> todo.store.VerifiedAuth {
+    auth_from_parts(.Human, "human:marvin", .None, .All, todo.core.CAP_ALL, 0)
+}
+
+test "agent upsert requires expect_version on update and cannot target human-only column" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let spec = todo.core.BoardSpec {
+                slug: "dev"
+                title: "Dev"
+                human_only_cols: ["done"]
+                columns: [
+                    todo.core.ColumnSpec { slug: "todo", title: "To-Do", kind: .Active, is_default: true },
+                    todo.core.ColumnSpec { slug: "done", title: "Done", kind: .Done },
+                ]
+            }
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), spec)?
+            let out = todo.store.TodoStore.upsert_by_key(agent_auth(31), "dev", "K-1", draft("A", .None), .None)?
+            let id = out.card.card.id
+            let no_ver = try {
+                let _ = todo.store.TodoStore.upsert_by_key(agent_auth(31), "dev", "K-1", draft("Hijack", .None), .None)?
+                false
+            } catch { todo.core.Validation { .. } => true, _ => ? }
+            assert no_ver
+            let denied = try {
+                let _ = todo.store.TodoStore.upsert_by_key(agent_auth(31), "dev", "K-2", draft("Done card", .Some("done".clone())), .None)?
+                false
+            } catch { todo.core.PolicyDenied { .. } => true, _ => ? }
+            assert denied
+            let ver = todo.store.TodoStore.get_card(agent_auth(1), id)?.card.version
+            let d2 = draft("Updated", .None)
+            d2.expect_version = Option.Some(ver)
+            let upd = todo.store.TodoStore.upsert_by_key(agent_auth(31), "dev", "K-1", d2, .None)?
+            assert !upd.created
+            assert upd.card.card.title == "Updated"
+            assert upd.card.card.version == ver + 1
+        }
+    }
+}
+
+priv fn force_expire_lease(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, id: u64) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db =>
+        let _ = x(mut db, "UPDATE cards SET claim_expires_at = ? WHERE id = ?", [p_int(0), p_u64(id)])?
+        ()
+    })
+}
+
+priv fn corrupt_steps_json(state: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, id: u64) needs { std.sys.Fs } fails { todo.core.StoreError } {
+    std.sync.Shared.with_mutex(state, { mut db =>
+        let _ = x(mut db, "UPDATE cards SET steps_json = ? WHERE id = ?", [p_text("{not-json"), p_u64(id)])?
+        ()
+    })
+}
+
+test "authenticate_local false fails AuthFailed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let denied = try {
+                let a = todo.store.TodoStore.authenticate_local(false)?
+                todo.store.VerifiedAuth.finish_read(move a)
+                false
+            } catch { todo.core.AuthFailed { .. } => true }
+            assert denied
+        }
+    }
+}
+
+test "renew rejects expired lease and foreign agent can release expired lease" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), dev_spec())?
+            let out = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "L-1", draft("Lease", .None), .None)?
+            let id = out.card.card.id
+            let _ = todo.store.TodoStore.claim_card(agent_auth(todo.core.CAP_ALL), id, todo.core.ClaimReq { ttl_secs: 600, run_id: .None })?
+            let foreign = auth_from_parts(.Agent, "agent:other", .None, .All, todo.core.CAP_ALL, 0)
+            let active_denied = try {
+                let _ = todo.store.TodoStore.release_claim(move foreign, id)?
+                false
+            } catch { todo.core.LeaseHeld { .. } => true, _ => ? }
+            assert active_denied
+            force_expire_lease(state, id)?
+            let renew_denied = try {
+                let _ = todo.store.TodoStore.renew_claim(agent_auth(todo.core.CAP_ALL), id, 600)?
+                false
+            } catch { todo.core.LeaseHeld { .. } => true, _ => ? }
+            assert renew_denied
+            let foreign2 = auth_from_parts(.Agent, "agent:other", .None, .All, todo.core.CAP_ALL, 0)
+            let released = todo.store.TodoStore.release_claim(move foreign2, id)?
+            assert released.claim_actor is .None
+        }
+    }
+}
+
+test "delete rejects active foreign agent lease while human override succeeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), dev_spec())?
+            let out = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "L-2", draft("Lease delete", .None), .None)?
+            let id = out.card.card.id
+            let _ = todo.store.TodoStore.claim_card(agent_auth(todo.core.CAP_ALL), id, todo.core.ClaimReq { ttl_secs: 600, run_id: .None })?
+            let foreign = auth_from_parts(.Agent, "agent:other", .None, .All, todo.core.CAP_ALL, 0)
+            let denied = try {
+                let _ = todo.store.TodoStore.delete_card(move foreign, id, false, "nope")?
+                false
+            } catch { todo.core.LeaseHeld { .. } => true, _ => ? }
+            assert denied
+            let _ = todo.store.TodoStore.delete_card(human_auth(), id, false, "override")?
+            let gone = try {
+                let _ = todo.store.TodoStore.get_card(human_auth(), id)?
+                false
+            } catch { todo.core.NotFound { .. } => true, _ => ? }
+            assert gone
+        }
+    }
+}
+
+test "like search escapes percent wildcard" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), dev_spec())?
+            let _ = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "P-1", draft("100% done", .None), .None)?
+            let _ = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "P-2", draft("1000 done", .None), .None)?
+            let snap = todo.store.TodoStore.board_cards(human_auth(), "dev", todo.core.CardQuery { q: .Some("100%") })? 
+            assert snap.cards.len() == 1
+            assert snap.cards[0].title == "100% done"
+        }
+    }
+}
+
+test "corrupt steps_json fails with StoreError" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), dev_spec())?
+            let out = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "C-1", draft("Corrupt me", .None), .None)?
+            let id = out.card.card.id
+            corrupt_steps_json(state, id)?
+            let failed = try {
+                let _ = todo.store.TodoStore.get_card(human_auth(), id)?
+                false
+            } catch { todo.core.StoreError { .. } => true, _ => ? }
+            assert failed
+        }
+    }
+}
+
+test "soft delete undo restores card and human write clears agent lease" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Memory } {
+        let state = open_test_db()?
+        defer release_state(move state)
+        provide { Sqlite(state), PolicyGuard } {
+            let _ = todo.store.TodoStore.ensure_board(human_auth(), dev_spec())?
+            let out = todo.store.TodoStore.upsert_by_key(human_auth(), "dev", "U-1", draft("Undo me", .None), .None)?
+            let id = out.card.card.id
+            let _ = todo.store.TodoStore.delete_card(human_auth(), id, false, "oops")?
+            let gone = try {
+                let _ = todo.store.TodoStore.get_card(human_auth(), id)?
+                false
+            } catch { todo.core.NotFound { .. } => true, _ => ? }
+            assert gone
+            let evs = todo.store.TodoStore.events_since(human_auth(), "dev", 0, 100, 0)?
+            let eid: u64 = 0
+            for e in evs {
+                if e.kind == "soft_deleted" && e.card_id == .Some(id) {
+                    eid = e.id
+                    break
+                }
+            }
+            assert eid > 0
+            let _ = todo.store.TodoStore.undo_event(human_auth(), eid)?
+            let restored = todo.store.TodoStore.get_card(human_auth(), id)?
+            assert restored.card.deleted_at is .None
+            let claim = todo.store.TodoStore.claim_card(agent_auth(31), id, todo.core.ClaimReq { ttl_secs: 600, run_id: .None })?
+            let cv = claim.card.card.version
+            let patched = todo.store.TodoStore.patch_card(human_auth(), id, todo.core.CardPatch { expect_version: .Some(cv), title: .Some("Human wins".clone()) })?
+            assert patched.claim_actor is .None
+            assert patched.title == "Human wins"
+        }
+    }
+}

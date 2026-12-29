@@ -1,0 +1,838 @@
+/// Board view: single-row top bar, Kanban columns, flat grouped list, Fizzy card tiles.
+namespace todo.web
+
+priv fn card_before(a: CardSummary, b: CardSummary) -> bool {
+    if a.starred != b.starred { return a.starred }
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.id < b.id
+}
+
+/// Indices into `snapshot.cards` for one column, strictly sorted starred DESC, rank ASC.
+pub fn sorted_column_cards(s: State, column_slug: str) -> Vec<u64> {
+    let xs = column_cards(s, column_slug)
+    match s.snapshot {
+        .Some(snap) => {
+            let i = 1u64
+            while i < xs.len() {
+                let key = xs[i]
+                let j = i
+                while j > 0u64 && card_before(snap.cards[key], snap.cards[xs[j - 1u64]]) {
+                    xs[j] = xs[j - 1u64]
+                    j -= 1u64
+                }
+                xs[j] = key
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    xs
+}
+
+/// Indices into `snapshot.cards` for the list view, same order.
+pub fn sorted_visible_cards(s: State) -> Vec<u64> {
+    let xs = visible_cards(s)
+    match s.snapshot {
+        .Some(snap) => {
+            let i = 1u64
+            while i < xs.len() {
+                let key = xs[i]
+                let j = i
+                while j > 0u64 && card_before(snap.cards[key], snap.cards[xs[j - 1u64]]) {
+                    xs[j] = xs[j - 1u64]
+                    j -= 1u64
+                }
+                xs[j] = key
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    xs
+}
+
+pub fn board_tags(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                let tags = snap.cards[i].tags.clone()
+                for j in 0..tags.len() {
+                    let name = tags[j].name.clone()
+                    let seen = false
+                    for k in 0..out.len() {
+                        if out[k] == name { seen = true }
+                    }
+                    if !seen && !name.is_empty() { out.push(name) }
+                }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn open_count(s: State) -> u64 {
+    let n = 0u64
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                let k = snap.cards[i].column_kind
+                if k != .Done { n += 1u64 }
+            }
+        }
+        .None => ()
+    }
+    n
+}
+
+priv fn done_count(s: State) -> u64 {
+    let n = 0u64
+    match s.snapshot {
+        .Some(snap) => {
+            for i in 0..snap.cards.len() {
+                if snap.cards[i].column_kind == .Done { n += 1u64 }
+            }
+        }
+        .None => ()
+    }
+    n
+}
+
+priv fn any_filter_active(s: State) -> bool {
+    if !s.filters.search_q.is_empty() { return true }
+    if s.filters.only_needs_human { return true }
+    if s.filters.only_starred { return true }
+    if s.filters.only_claimed { return true }
+    if s.filters.include_done { return true }
+    if !s.filters.filter_tag.is_empty() { return true }
+    false
+}
+
+priv fn board_is_outreach(s: State) -> bool {
+    match s.snapshot {
+        .Some(snap) => snap.board.policy == .Outreach
+        .None => false
+    }
+}
+
+priv fn due_tone(tone: DueTone) -> Tone {
+    match tone {
+        .Overdue => .Danger
+        .Today => .Warn
+        .Soon => .Accent
+        .Normal => .Neutral
+    }
+}
+
+priv fn stage_dot_class(kind: ColumnKind) -> str {
+    match kind {
+        .Done => "stagedot stagedot--done"
+        .Parked => "stagedot stagedot--parked"
+        .WaitingHuman => "stagedot stagedot--maybe"
+        .Waiting => "stagedot stagedot--maybe"
+        .Replied => "stagedot stagedot--ok"
+        .InProgress => "stagedot stagedot--active"
+        .Active => "stagedot stagedot--active"
+    }
+}
+
+priv fn stage_dot(kind: ColumnKind, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.class(stage_dot_class(kind))
+        if kind == .Done { ds_icon_check(12, mut v) }
+    }
+}
+
+priv fn tag_class(color: str) -> str {
+    let c = std.text.ascii_lower_str(color.clone())
+    if c == "blue" { "tag tag--blue" }
+    else if c == "green" { "tag tag--green" }
+    else if c == "yellow" { "tag tag--yellow" }
+    else if c == "mauve" { "tag tag--mauve" }
+    else if c == "pink" { "tag tag--pink" }
+    else if c == "teal" { "tag tag--teal" }
+    else if c == "peach" { "tag tag--peach" }
+    else if c == "sky" { "tag tag--sky" }
+    else if c == "red" { "tag tag--red" }
+    else if c == "purple" || c == "#cba6f7" { "tag tag--mauve" }
+    else if c == "gold" || c == "#f59e0b" { "tag tag--yellow" }
+    else { "tag" }
+}
+
+priv fn column_count_text(s: State, col: Column, count: u64) -> str {
+    match s.snapshot {
+        .Some(snap) => {
+            match snap.board.wip_limit {
+                .Some(cap) => {
+                    if col.kind == .Active { "${count}/${cap}" } else { "${count}" }
+                }
+                .None => "${count}"
+            }
+        }
+        .None => "${count}"
+    }
+}
+
+priv fn column_count_class(s: State, col: Column, count: u64) -> str {
+    match s.snapshot {
+        .Some(snap) => {
+            match snap.board.wip_limit {
+                .Some(cap) => {
+                    if col.kind == .Active {
+                        if count > cap { "column__count is-over" }
+                        else if count >= cap { "column__count is-at-cap" }
+                        else { "column__count" }
+                    } else { "column__count" }
+                }
+                .None => "column__count"
+            }
+        }
+        .None => "column__count"
+    }
+}
+
+priv fn due_text(dl: DueLabel) -> str {
+    let t = dl.text.clone()
+    if dl.tone == .Overdue {
+        if t.starts_with("Overdue ") && t.len() > 8u64 { return "Overdue · ${t[8u64..t.len()].clone()}" }
+        return t
+    }
+    if dl.tone == .Today { return "Today" }
+    if dl.tone == .Soon { return "Tomorrow" }
+    if t.starts_with("Due ") && t.len() > 4u64 { return t[4u64..t.len()].clone() }
+    t
+}
+
+priv fn due_pill_class(dl: DueLabel) -> str {
+    match dl.tone {
+        .Overdue => "duepill duepill--danger"
+        .Today => "duepill duepill--gold"
+        .Soon => "duepill duepill--gold"
+        .Normal => "duepill"
+    }
+}
+
+pub fn draw_board(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(if s.drag_active { "view-board board--dragging" } else { "view-board" })
+        let title = if s.active_board_slug.is_empty() { "Board".clone() } else { board_title_of_slug(s, s.active_board_slug.clone()) }
+        let done_n = done_count(s)
+        let count_text = if done_n > 0u64 { "${open_count(s)} open · ${done_n} done" } else { "${open_count(s)} open" }
+        v.div { v =>
+            v.class("board-topbar")
+            v.div { v =>
+                v.class("board-topbar__left")
+                v.h1 { v => v.class("board-title"); v.text(title) }
+                v.span { v => v.class("board-count"); v.text(count_text) }
+            }
+            v.div { v =>
+                v.class("board-topbar__right")
+                v.div { v =>
+                    v.class("viewseg")
+                    v.button { v =>
+                        v.class(if s.view_mode == .Kanban { "viewseg__btn is-active" } else { "viewseg__btn" })
+                        v.type_attr("button")
+                        v.attr("aria-pressed", if s.view_mode == .Kanban { "true" } else { "false" })
+                        v.on_click(.SetViewMode(.Kanban))
+                        ds_icon_columns(14, mut v)
+                        v.span { v => v.text("Board") }
+                    }
+                    v.button { v =>
+                        v.class(if s.view_mode == .List { "viewseg__btn is-active" } else { "viewseg__btn" })
+                        v.type_attr("button")
+                        v.attr("aria-pressed", if s.view_mode == .List { "true" } else { "false" })
+                        v.on_click(.SetViewMode(.List))
+                        ds_icon_list(14, mut v)
+                        v.span { v => v.text("List") }
+                    }
+                }
+                v.div { v =>
+                    v.class("filtersearch")
+                    ds_icon_search(14, mut v)
+                    v.input { v =>
+                        v.class("filtersearch__input")
+                        v.id("search")
+                        v.type_attr("search")
+                        v.aria_label("Search cards")
+                        v.placeholder("Filter cards…")
+                        v.prop_str("value", s.filters.search_q)
+                        v.on_input(.SearchInput)
+                    }
+                    ds_kbd("F", mut v)
+                }
+                draw_filter_chip("Needs You", s.filters.only_needs_human, .ToggleNeedsHuman, mut v)
+                draw_filter_chip("Claimed", s.filters.only_claimed, .ToggleClaimed, mut v)
+                draw_filter_chip("Starred", s.filters.only_starred, .ToggleStarred, mut v)
+                draw_filter_chip("Done", s.filters.include_done, .ToggleIncludeDone, mut v)
+                v.div { v =>
+                    v.class("tagselect")
+                    ds_icon_tag(14, mut v)
+                    v.select { v =>
+                        v.class("tagselect__select")
+                        v.aria_label("Tag filter")
+                        v.on_change(.TagPick)
+                        v.option { v =>
+                            v.value_prop("")
+                            v.bool_attr("selected", s.filters.filter_tag.is_empty())
+                            v.text("All tags")
+                        }
+                        let tags = board_tags(s)
+                        let active_tag_present = false
+                        for ti in 0..tags.len() {
+                            let tag = tags[ti]
+                            if tag == s.filters.filter_tag { active_tag_present = true }
+                            v.option { v =>
+                                v.value_prop(tag.clone())
+                                v.bool_attr("selected", s.filters.filter_tag == tag)
+                                v.text(tag.clone())
+                            }
+                        }
+                        if !s.filters.filter_tag.is_empty() && !active_tag_present {
+                            v.option { v =>
+                                v.value_prop(s.filters.filter_tag.clone())
+                                v.bool_attr("selected", true)
+                                v.text(s.filters.filter_tag.clone())
+                            }
+                        }
+                    }
+                    v.span { v => v.class("tagselect__chev"); ds_icon_chevron_down(12, mut v) }
+                }
+                if any_filter_active(s) {
+                    v.button { v =>
+                        v.class("filterclear")
+                        v.type_attr("button")
+                        v.on_click(.ClearFilters)
+                        ds_icon_rotate_ccw(14, mut v)
+                        v.span { v => v.text("Clear") }
+                    }
+                }
+                v.button { v =>
+                    v.class("board-newbtn")
+                    v.type_attr("button")
+                    v.on_click(.OpenNewCard)
+                    ds_icon_plus(16, mut v)
+                    v.span { v => v.text("New card") }
+                }
+            }
+        }
+        if !s.error.is_empty() {
+            v.div { v =>
+                v.class("error-strip")
+                v.p { v => v.class("error"); v.role("alert"); v.text(s.error.clone()) }
+                ds_btn(.Secondary, .Sm, "Retry", .None, .Refresh, mut v)
+            }
+        }
+        match s.snapshot {
+            .None => ds_skeleton_board(mut v),
+            .Some(snap) => {
+                if s.view_mode == .List {
+                    draw_board_list(s, snap, mut v)
+                } else {
+                    v.div { v =>
+                        v.class("stage-pills")
+                        for ci in 0..snap.columns.len() {
+                            let c = snap.columns[ci]
+                            let cnt = sorted_column_cards(s, c.slug.clone()).len()
+                            v.button { v =>
+                                v.class("stagepill")
+                                v.type_attr("button")
+                                v.on_click(.Noop)
+                                stage_dot(c.kind, mut v)
+                                v.span { v => v.text(c.title.clone()) }
+                                v.span { v => v.class("stagepill__count"); v.text("${cnt}") }
+                            }
+                        }
+                    }
+                    v.div { v =>
+                        v.class("kanban-scroll")
+                        for ci in 0..snap.columns.len() {
+                            draw_column(s, ci.to_u32(), snap.columns[ci], mut v)
+                        }
+                    }
+                }
+            }
+        }
+        if s.drag_active {
+            match s.drag_card_id {
+                .Some(drag_id) => {
+                    match snapshot_card(s, drag_id) {
+                        .Some(card) => draw_drag_ghost(s, card, mut v),
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn draw_filter_chip(label: str, active: bool, msg: Msg, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(if active { "filterchip is-active" } else { "filterchip" })
+        v.type_attr("button")
+        v.aria_label(if label == "Done" { "Include Done" } else { label.clone() })
+        v.attr("aria-pressed", if active { "true" } else { "false" })
+        v.on_click(msg)
+        v.span { v => v.text(label) }
+        if active { ds_icon_check(12, mut v) }
+    }
+}
+
+priv fn draw_stage_list_head(col: Column, count: u64, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("list-group__head")
+        stage_dot(col.kind, mut v)
+        v.h2 { v => v.class("list-group__title"); v.text(col.title.clone()) }
+        v.span { v => v.class("list-group__count"); v.text("${count}") }
+    }
+}
+
+priv fn draw_board_list(s: State, snap: BoardSnapshot, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("view-scroll")
+        v.div { v =>
+            v.class("list-wrap")
+            for ci in 0..snap.columns.len() {
+                let col = snap.columns[ci]
+                let idxs = sorted_column_cards(s, col.slug.clone())
+                v.section { v =>
+                    v.key("list-stage-${col.slug}")
+                    v.class("list-group")
+                    draw_stage_list_head(col.clone(), idxs.len(), mut v)
+                    if idxs.len() == 0u64 {
+                        v.div { v =>
+                            v.class("list-empty")
+                            v.text("No cards")
+                        }
+                    } else {
+                        for i in 0..idxs.len() {
+                            draw_list_row(s, snap.cards[idxs[i]], mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_column_head(s: State, col_idx: u32, c: Column, collapsed: bool, cards_len: u64, mut v: web.View<Msg>) {
+    let collapsible = c.kind == .Parked || c.kind == .Done
+    v.div { v =>
+        v.class("column__head")
+        stage_dot(c.kind, mut v)
+        v.h2 { v => v.class("column__title"); v.text(c.title.clone()) }
+        v.span { v => v.class(column_count_class(s, c, cards_len)); v.text(column_count_text(s, c, cards_len)) }
+        v.div { v =>
+            v.class("column__actions")
+            if collapsible {
+                v.button { v =>
+                    v.class("column__iconbtn column__toggle")
+                    v.type_attr("button")
+                    v.aria_label(if collapsed { "Expand ${c.title}" } else { "Collapse ${c.title}" })
+                    v.on_click(.ToggleColumn(col_idx))
+                    if collapsed { ds_icon_chevron_right(14, mut v) } else { ds_icon_chevron_down(14, mut v) }
+                }
+            }
+            if !collapsed {
+                v.button { v =>
+                    v.class("column__iconbtn column__addbtn")
+                    v.type_attr("button")
+                    v.aria_label("Add card to ${c.title}")
+                    v.on_click(.QuickAddOpen(col_idx))
+                    ds_icon_plus(14, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_column(s: State, col_idx: u32, c: Column, mut v: web.View<Msg>) {
+    let collapsed = is_collapsed(s, c.slug.clone())
+    let idxs = sorted_column_cards(s, c.slug.clone())
+    let drop_target = s.drag_active && s.drag_over_col == c.slug
+    let col_cls = if collapsed {
+        if drop_target { "column is-collapsed column--drop-target" } else { "column is-collapsed" }
+    } else if drop_target {
+        "column column--drop-target"
+    } else {
+        "column"
+    }
+    v.section { v =>
+        v.key("col-${c.slug}")
+        v.attr("id", "col-${c.slug}")
+        v.class(col_cls)
+        draw_column_head(s, col_idx, c.clone(), collapsed, idxs.len(), mut v)
+        if !collapsed {
+            v.div { v =>
+                v.class("column__cards")
+                match s.snapshot {
+                    .Some(snap) => {
+                        let drag_id = match s.drag_card_id {
+                            .Some(d) => d
+                            .None => 0u64
+                        }
+                        let show_ind = s.drag_active && s.drag_over_col == c.slug
+                        let drop_pos = if s.drag_insert_idx < 0i32 { 0u64 } else { s.drag_insert_idx.to_u64() }
+                        let seen = 0u64
+                        for i in 0..idxs.len() {
+                            let card = snap.cards[idxs[i]]
+                            if show_ind && card.id == drag_id {
+                                draw_card_tile(s, card, false, mut v)
+                            } else {
+                                if show_ind && seen == drop_pos {
+                                    draw_drop_indicator(mut v)
+                                }
+                                draw_card_tile(s, card, false, mut v)
+                                seen += 1u64
+                            }
+                        }
+                        if show_ind && seen <= drop_pos {
+                            draw_drop_indicator(mut v)
+                        }
+                    }
+                    .None => ()
+                }
+                if idxs.len() == 0u64 {
+                    draw_empty_column(col_idx, mut v)
+                }
+            }
+            let editing_here = match s.quick_add_col {
+                .Some(q) => q == col_idx
+                .None => false
+            }
+            if editing_here {
+                v.form { v =>
+                    v.key("quick-add-${col_idx}")
+                    v.class("quick-add column__quickadd")
+                    v.on_submit(.QuickAddSubmit)
+                    v.input { v =>
+                        v.class("quick-add__input")
+                        v.attr("id", "quick-add-input")
+                        v.type_attr("text")
+                        v.name_attr("quick-add")
+                        v.placeholder("Card title…")
+                        v.aria_label("New card title")
+                        v.prop_str("value", s.quick_add_title)
+                        v.on_input(.QuickAddInput)
+                    }
+                    v.div { v =>
+                        v.class("quick-add__actions")
+                        ds_btn(.Ghost, .Sm, "Cancel", .None, .QuickAddCancel, mut v)
+                        ds_submit_btn(.Primary, .Sm, "Add", .None, mut v)
+                    }
+                }
+            } else if idxs.len() > 0u64 {
+                v.div { v =>
+                    v.class("column__foot")
+                    v.button { v =>
+                        v.class("column__addcard")
+                        v.type_attr("button")
+                        v.on_click(.QuickAddOpen(col_idx))
+                        v.text("+ Add card")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_empty_column(col_idx: u32, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("column__empty")
+        v.p { v =>
+            v.class("column__emptytext")
+            v.text("Drop a card here")
+        }
+        ds_btn(.Secondary, .Sm, "+ Add card", .None, .QuickAddOpen(col_idx), mut v)
+    }
+}
+
+priv fn draw_drop_indicator(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("drop-indicator")
+    }
+}
+
+priv fn card_has_claim(c: CardSummary) -> bool {
+    match c.claim {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn card_has_assignee(c: CardSummary) -> bool {
+    if card_has_claim(c) { return true }
+    c.assignee_kind != .Any
+}
+
+priv fn card_has_meta(c: CardSummary) -> bool {
+    if c.tags.len() > 0u64 { return true }
+    if c.steps_total > 0u64 { return true }
+    if c.due_at is .Some(_) { return true }
+    if c.needs_human { return true }
+    if c.blocked_by.len() > 0u64 { return true }
+    if card_has_assignee(c) { return true }
+    false
+}
+
+priv fn draw_card_meta(s: State, c: CardSummary, mut v: web.View<Msg>) {
+    if !card_has_meta(c) { return }
+    v.div { v =>
+        v.class("card__meta")
+        let cap = if c.tags.len() > 3u64 { 3u64 } else { c.tags.len() }
+        for ti in 0..cap {
+            let tag = c.tags[ti]
+            v.span { v =>
+                v.class(tag_class(tag.color.clone()))
+                v.span { v => v.class("tag__dot") }
+                v.span { v => v.class("tag__label"); v.text(tag.name.clone()) }
+            }
+        }
+        if c.tags.len() > 3u64 {
+            v.span { v =>
+                v.class("tagmore")
+                v.text("+${c.tags.len() - 3u64}")
+            }
+        }
+        if c.steps_total > 0u64 {
+            let clamped = if c.steps_done > c.steps_total { c.steps_total } else { c.steps_done }
+            let pct = (clamped * 100u64) / c.steps_total
+            v.span { v =>
+                v.class("card__check")
+                v.span { v =>
+                    v.class("card__checktrack")
+                    v.span { v =>
+                        v.class("card__checkfill")
+                        v.style_attr("width: ${pct}%")
+                    }
+                }
+                v.span { v =>
+                    v.class("card__checktext")
+                    v.text("${c.steps_done}/${c.steps_total}")
+                }
+            }
+        }
+        match c.due_at {
+            .Some(d) => {
+                let dl = format_due(d.clone(), s.now_ms.to_i64())
+                v.span { v =>
+                    v.class(due_pill_class(dl))
+                    ds_icon_calendar(12, mut v)
+                    v.text(due_text(dl))
+                }
+            }
+            .None => ()
+        }
+        if c.needs_human {
+            v.span { v =>
+                v.class("flag flag--needs")
+                v.text("Needs You")
+            }
+        }
+        match c.claim {
+            .Some(cl) => {
+                let remain = format_lease_remaining(cl.expires_unix, s.now_ms.to_i64())
+                v.span { v =>
+                    v.class("flag flag--claim")
+                    v.span { v => v.class("claim-dot") }
+                    let label = if cl.actor.starts_with("agent:") { cl.actor.clone() } else { "Agent ${cl.actor}" }
+                    v.text("${label} · ${remain}")
+                }
+            }
+            .None => ()
+        }
+        if c.blocked_by.len() > 0u64 {
+            v.span { v =>
+                v.class("flag flag--blocked")
+                v.text("Blocked (${c.blocked_by.len()})")
+            }
+        }
+        if card_has_assignee(c) {
+            let full = match c.claim {
+                .Some(cl) => cl.actor.clone()
+                .None => {
+                    if c.assignee_kind == .Human { s.actor.clone() }
+                    else if c.assignee_kind == .Agent { "Agent".clone() }
+                    else { "Unassigned".clone() }
+                }
+            }
+            v.span { v =>
+                v.class("card__avatar")
+                v.title_attr(full)
+                if c.claim is .Some(_) { ds_icon_bot(12, mut v) }
+                else if c.assignee_kind == .Agent { ds_icon_bot(12, mut v) }
+                else { ds_icon_user(12, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_card_top(s: State, c: CardSummary, interactive: bool, dragging: bool, mut v: web.View<Msg>) {
+    let done = c.column_kind == .Done
+    v.div { v =>
+        v.class("card__top")
+        v.div { v =>
+            v.class("card__topmain")
+            v.span { v =>
+                v.class("card__key")
+                match c.external_key {
+                    .Some(k) => v.text(k.clone())
+                    .None => v.text("#${c.id}")
+                }
+            }
+            if c.starred {
+                v.span { v => v.class("card__star"); ds_icon_star_filled(14, mut v) }
+            }
+        }
+        if interactive {
+            v.div { v =>
+                v.class("card__topactions")
+                v.button { v =>
+                    v.class(if done { "card__iconbtn card__iconbtn--done is-on" } else { "card__iconbtn card__iconbtn--done" })
+                    v.type_attr("button")
+                    v.aria_label(if done { "Card is done" } else { "Mark card done" })
+                    v.on_pointer_down(.Noop)
+                    v.on_click(.CardDone(c.id))
+                    if done { ds_icon_check(12, mut v) } else { ds_icon_circle(12, mut v) }
+                }
+                v.button { v =>
+                    v.class(if c.starred { "card__iconbtn card__iconbtn--star is-on" } else { "card__iconbtn card__iconbtn--star" })
+                    v.type_attr("button")
+                    v.aria_label(if c.starred { "Unstar card" } else { "Star card" })
+                    v.on_pointer_down(.Noop)
+                    v.on_click(.ToggleStar(c.id))
+                    if c.starred { ds_icon_star_filled(14, mut v) } else { ds_icon_star(14, mut v) }
+                }
+            }
+        }
+    }
+}
+
+/// Floating preview that follows the pointer while a card is being dragged.
+priv fn draw_drag_ghost(s: State, c: CardSummary, mut v: web.View<Msg>) {
+    let gx = s.drag_client_x - s.drag_offset_x
+    let gy = s.drag_client_y - s.drag_offset_y
+    v.div { v =>
+        v.key("drag-ghost")
+        v.class("card card--drag-ghost")
+        v.style_attr("left: ${gx}px; top: ${gy}px; width: ${s.drag_card_w}px;")
+        draw_card_top(s, c.clone(), false, true, mut v)
+        v.div { v =>
+            v.class("card__title card__title--ghost")
+            v.text(c.title.clone())
+        }
+        draw_card_meta(s, c.clone(), mut v)
+    }
+}
+
+priv fn draw_list_row(s: State, c: CardSummary, mut v: web.View<Msg>) {
+    let done = c.column_kind == .Done
+    let cls = if c.starred { "list-row is-starred" } else { "list-row" }
+    v.article { v =>
+        v.key("row-${c.id}")
+        v.class(cls)
+        v.attr("id", "row-${c.id}")
+        v.button { v =>
+            v.class(if done { "rowdone is-on" } else { "rowdone" })
+            v.type_attr("button")
+            v.aria_label(if done { "Card is done" } else { "Mark card done" })
+            v.on_pointer_down(.Noop)
+            v.on_click(.CardDone(c.id))
+            if done { ds_icon_check(12, mut v) } else { ds_icon_circle(12, mut v) }
+        }
+        v.div { v =>
+            v.class("list-row__main")
+            v.button { v =>
+                v.class("list-row__title")
+                v.type_attr("button")
+                v.on_click(.OpenCard(c.id))
+                v.text(c.title.clone())
+            }
+            if card_has_meta(c) || c.column_kind == .Done || c.starred {
+                v.div { v =>
+                    v.class("list-row__meta")
+                    v.span { v =>
+                        v.class("card__key")
+                        match c.external_key {
+                            .Some(k) => v.text(k.clone())
+                            .None => v.text("#${c.id}")
+                        }
+                    }
+                    if c.starred {
+                        v.span { v => v.class("rowstar"); ds_icon_star_filled(12, mut v) }
+                    }
+                    if c.needs_human {
+                        v.span { v => v.class("flag flag--needs"); v.text("Needs You") }
+                    }
+                    let cap = if c.tags.len() > 3u64 { 3u64 } else { c.tags.len() }
+                    for ti in 0..cap {
+                        let tag = c.tags[ti]
+                        v.span { v =>
+                            v.class(tag_class(tag.color.clone()))
+                            v.span { v => v.class("tag__dot") }
+                            v.span { v => v.class("tag__label"); v.text(tag.name.clone()) }
+                        }
+                    }
+                    match c.due_at {
+                        .Some(d) => {
+                            let dl = format_due(d.clone(), s.now_ms.to_i64())
+                            v.span { v =>
+                                v.class(due_pill_class(dl))
+                                ds_icon_calendar(12, mut v)
+                                v.text(due_text(dl))
+                            }
+                        }
+                        .None => ()
+                    }
+                    match c.claim {
+                        .Some(cl) => {
+                            let remain = format_lease_remaining(cl.expires_unix, s.now_ms.to_i64())
+                            v.span { v =>
+                                v.class("rowmeta__claim")
+                                let label = if cl.actor.starts_with("agent:") { cl.actor.clone() } else { "Agent ${cl.actor}" }
+                                v.text("${label} · ${remain}")
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_card_tile(s: State, c: CardSummary, compact: bool, mut v: web.View<Msg>) {
+    if compact {
+        draw_list_row(s, c, mut v)
+        return
+    }
+    let dragging = s.drag_active && s.drag_card_id == .Some(c.id)
+    let base = if c.column_kind == .Done {
+        if c.starred { "card is-starred is-done" } else { "card is-done" }
+    } else {
+        if c.starred { "card is-starred" } else { "card" }
+    }
+    let row_cls = if dragging { "${base} card--dragging-origin" } else { base }
+    v.article { v =>
+        v.key("card-${c.id}")
+        v.class(row_cls)
+        v.attr("id", "card-${c.id}")
+        v.attr("tabindex", "0")
+        v.attr("aria-roledescription", "draggable card")
+        v.on_pointer_down(.CardPointerDown(c.id))
+        v.on_pointer_move(.CardPointerMove)
+        v.on_pointer_up(.CardPointerUp)
+        v.on_pointer_cancel(.CardPointerCancel)
+        v.on_lost_pointer_capture(.CardPointerCancel)
+        v.on_keydown(.CardKeyDown(c.id))
+        draw_card_top(s, c.clone(), true, false, mut v)
+        v.button { v =>
+            v.class("card__title")
+            v.type_attr("button")
+            v.on_click(.OpenCard(c.id))
+            v.text(c.title.clone())
+        }
+        draw_card_meta(s, c, mut v)
+    }
+}

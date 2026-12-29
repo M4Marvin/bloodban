@@ -1,0 +1,293 @@
+namespace todo.transport
+
+pub fn dispatch_authorized(req_id: u64, move auth: todo.store.VerifiedAuth, op: todo.core.RpcOp) -> todo.core.RpcResp needs { todo.store.TodoStore } {
+    match op {
+        .Health => {
+            todo.store.VerifiedAuth.finish_read(move auth)
+            rpc_ok(req_id, std.json.encode(todo.store.TodoStore.health()))
+        },
+        .WhoAmI => {
+            let stamp = auth.into_stamp()
+            rpc_ok(req_id, std.json.encode(stamp))
+        },
+        .ListBoards => {
+            try {
+                let res = todo.store.TodoStore.list_boards(move auth)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .BoardCards { slug, q } => {
+            try {
+                let res = todo.store.TodoStore.board_cards(move auth, slug, q)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .GetCard { id } => {
+            try {
+                let res = todo.store.TodoStore.get_card(move auth, id)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .HumanInbox { since_iso } => {
+            try {
+                let res = todo.store.TodoStore.human_inbox(move auth, since_iso)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .EventsSince { slug, since_id, limit, wait_secs } => {
+            try {
+                let res = todo.store.TodoStore.events_since(move auth, slug, since_id, limit, wait_secs)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .ClaimNext { board, req } => {
+            try {
+                let res = todo.store.TodoStore.claim_next(move auth, board, req)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .ClaimCard { id, req } => {
+            try {
+                let res = todo.store.TodoStore.claim_card(move auth, id, req)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .RenewClaim { id, ttl_secs } => {
+            try {
+                let res = todo.store.TodoStore.renew_claim(move auth, id, ttl_secs)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .ReleaseClaim { id } => {
+            try {
+                let res = todo.store.TodoStore.release_claim(move auth, id)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .Handoff { id, req } => {
+            try {
+                let res = todo.store.TodoStore.handoff_to_human(move auth, id, req)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .Approve { id, req } => {
+            try {
+                let res = todo.store.TodoStore.approve_card(move auth, id, req)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .EnsureBoard { spec } => {
+            try {
+                let res = todo.store.TodoStore.ensure_board(move auth, spec)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .UpsertByKey { slug, key, draft, idem } => {
+            try {
+                let res = todo.store.TodoStore.upsert_by_key(move auth, slug, key, draft, idem)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.GateRejected { rule, message, hint } => rpc_err(req_id, .GateRejected, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .PatchCard { id, patch } => {
+            try {
+                let res = todo.store.TodoStore.patch_card(move auth, id, patch)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.GateRejected { rule, message, hint } => rpc_err(req_id, .GateRejected, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .MoveCard { id, dest } => {
+            try {
+                let res = todo.store.TodoStore.move_card(move auth, id, dest)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .SetDep { card_id, blocked_by, remove } => {
+            try {
+                let _ = todo.store.TodoStore.set_dep(move auth, card_id, blocked_by, remove)?
+                rpc_ok(req_id, "null")
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.CycleDetected { message, hint } => rpc_err(req_id, .CycleDetected, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .DeleteCard { id, purge, reason } => {
+            try {
+                let _ = todo.store.TodoStore.delete_card(move auth, id, purge, reason)?
+                rpc_ok(req_id, "null")
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.LeaseHeld { card_id, holder, expires_in_secs } => rpc_err(req_id, .LeaseHeld, "card ${card_id} is leased by ${holder} for ${expires_in_secs}s", "Wait for the lease to expire or ask the holder"),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .AddComment { id, req } => {
+            try {
+                let res = todo.store.TodoStore.add_comment(move auth, id, req)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Validation { message, hint } => rpc_err(req_id, .Validation, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .TidyBoard { slug, older_than_secs } => {
+            try {
+                let res = todo.store.TodoStore.tidy_board(move auth, slug, older_than_secs)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.BurstExceeded { actor, limit_per_min, retry_after_secs } => rpc_err(req_id, .BurstExceeded, "burst limit ${limit_per_min}/min for ${actor}", "Retry after ${retry_after_secs}s"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .UndoEvent { event_id } => {
+            try {
+                let res = todo.store.TodoStore.undo_event(move auth, event_id)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.NotFound { message } => rpc_err(req_id, .NotFound, message.clone(), ""),
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.Conflict { card_id, expected_version, current_version, last_actor } => rpc_err(req_id, .Conflict, "version conflict on card ${card_id}: expected ${expected_version}, current ${current_version} (last ${last_actor})", "Re-read the card and retry with the current version"),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+        .RollbackActor { target_actor, since_iso, dry_run } => {
+            try {
+                let res = todo.store.TodoStore.rollback_actor(move auth, target_actor, since_iso, dry_run)?
+                rpc_ok(req_id, std.json.encode(res))
+            } catch {
+                todo.core.PolicyDenied { message, hint, .. } => rpc_err(req_id, .PolicyDenied, message.clone(), hint.clone()),
+                todo.core.StoreError { message } => rpc_err(req_id, .Internal, message.clone(), "")
+            }
+        },
+    }
+}
+
+pub fn dispatch(env: todo.core.RpcEnvelope) -> todo.core.RpcResp needs { todo.store.TodoStore } {
+    let req_id = env.req_id
+    let token = env.token ?? ""
+    let run_id = env.run_id
+    let auth = try {
+        todo.store.TodoStore.authenticate(token, run_id)?
+    } catch {
+        todo.core.AuthFailed { message, hint } => return rpc_err(req_id, .AuthFailed, message.clone(), hint.clone()),
+        todo.core.StoreError { message } => return rpc_err(req_id, .Internal, message.clone(), ""),
+    }
+    dispatch_authorized(req_id, move auth, env.op)
+}
+
+/// Local CLI entry: implicit human only when the local process itself is interactive.
+pub fn dispatch_local(env: todo.core.RpcEnvelope, is_local_tty: bool) -> todo.core.RpcResp needs { todo.store.TodoStore } {
+    let req_id = env.req_id
+    let token = env.token ?? ""
+    let run_id = env.run_id
+    if token.is_empty() && is_local_tty {
+        let auth = try {
+            todo.store.TodoStore.authenticate_local(is_local_tty)?
+        } catch {
+            todo.core.AuthFailed { message, hint } => return rpc_err(req_id, .AuthFailed, message.clone(), hint.clone()),
+        }
+        return dispatch_authorized(req_id, move auth, env.op)
+    }
+    let auth = try {
+        todo.store.TodoStore.authenticate(token, run_id)?
+    } catch {
+        todo.core.AuthFailed { message, hint } => return rpc_err(req_id, .AuthFailed, message.clone(), hint.clone()),
+        todo.core.StoreError { message } => return rpc_err(req_id, .Internal, message.clone(), ""),
+    }
+    dispatch_authorized(req_id, move auth, env.op)
+}
+

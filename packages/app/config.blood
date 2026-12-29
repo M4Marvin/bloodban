@@ -1,0 +1,303 @@
+namespace todo.app
+
+pub struct Config {
+    pub api_url: str = ""
+    pub db_path: str = "~/data/todo/todo.db"
+    pub token_file: str = "~/.config/todo/token"
+    pub timezone: str = "Asia/Kolkata"
+    pub default_board: str = "inbox"
+    pub transport: str = "auto"
+}
+
+pub struct Parsed {
+    pub pos: Vec<str>
+    pub flags: Map<str, Vec<str>>
+}
+
+pub const BOOL_FLAGS: [str; 27] = [
+    "--json", "--dry-run", "--non-interactive", "--quiet", "--verbose",
+    "--star", "--unstar", "--clear-due", "--no-auto-start", "--purge", "--yes",
+    "--orphaned", "--done", "--open", "--all", "--compact", "--full", "--unclaimed",
+    "--needs-human", "--include-done", "--kanban-first", "--fix-orphans", "--local",
+    "--allow-human-mcp", "--no-star", "--preserve-order", "--help",
+]
+
+pub fn parse_args(args: Vec<str>) -> Parsed {
+    let pos: Vec<str> = []
+    let flags: Map<str, Vec<str>> = Map.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            i += 1
+            while i < args.len() {
+                pos.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a == "-q" && i + 1 < args.len() {
+            let key = "-q".clone()
+            let prev = flags.lookup(key.clone()) ?? []
+            prev.push(args[i + 1].clone())
+            flags.insert(key, prev)
+            i += 2
+            continue
+        }
+        if a.starts_with("--") {
+            let eq = try { a.find("=")? } catch { std.NotFound { .. } => std.u64.MAX }
+            if eq != std.u64.MAX {
+                let key: str = a[0..eq].clone()
+                let val: str = a[eq + 1..a.len()].clone()
+                let prev = flags.lookup(key.clone()) ?? []
+                prev.push(val)
+                flags.insert(key, prev)
+                i += 1
+                continue
+            }
+            let is_bool = is_bool_flag(a)
+            if is_bool {
+                let key = a.clone()
+                let prev = flags.lookup(key.clone()) ?? []
+                prev.push("true")
+                flags.insert(key, prev)
+                i += 1
+            } else if i + 1 < args.len() {
+                let key = a.clone()
+                let prev = flags.lookup(key.clone()) ?? []
+                prev.push(args[i + 1].clone())
+                flags.insert(key, prev)
+                i += 2
+            } else {
+                let key = a.clone()
+                let prev = flags.lookup(key.clone()) ?? []
+                prev.push("true")
+                flags.insert(key, prev)
+                i += 1
+            }
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    Parsed { pos, flags }
+}
+
+pub fn is_bool_flag(name: str) -> bool {
+    for f in BOOL_FLAGS {
+        if f == name { return true }
+    }
+    false
+}
+
+pub fn Parsed.has(p: Parsed, name: str) -> bool {
+    p.flags.contains(name)
+}
+
+pub fn Parsed.value(p: Parsed, name: str) -> Option<str> {
+    match p.flags.lookup(name) {
+        .Some(v) => if v.is_empty() { Option.None } else { Option.Some(v[v.len() - 1].clone()) },
+        .None => Option.None,
+    }
+}
+
+pub fn Parsed.values(p: Parsed, name: str) -> Vec<str> {
+    p.flags.lookup(name) ?? []
+}
+
+pub fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn parse_config_file(text: str) -> Config {
+    let cfg = Config {}
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let eq = try { t.find("=")? } catch { std.NotFound { .. } => continue }
+        let key: str = t[0..eq].trim().clone()
+        let val_raw: str = t[eq + 1..t.len()].trim().clone()
+        let val: str = strip_quotes(val_raw)
+        if key == "api_url" { cfg.api_url = val }
+        else if key == "db_path" { cfg.db_path = val }
+        else if key == "token_file" { cfg.token_file = val }
+        else if key == "timezone" { cfg.timezone = val }
+        else if key == "default_board" { cfg.default_board = val }
+        else if key == "transport" { cfg.transport = val }
+    }
+    cfg
+}
+
+pub fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let base: str = match xdg {
+        .Some(x) => if x.is_empty() { "${home}/.config" } else { x }
+        .None => "${home}/.config"
+    }
+    let path = "${base}/todo/config.toml"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+    let parsed = parse_config_file(text)
+    let cfg2 = Config {
+        api_url: parsed.api_url
+        db_path: parsed.db_path
+        token_file: parsed.token_file
+        timezone: parsed.timezone
+        default_board: parsed.default_board
+        transport: parsed.transport
+    }
+    cfg2
+}
+
+pub fn expand_home(p: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if p == "~" {
+        home
+    } else if p.starts_with("~/") {
+        "${home}/${p[2..p.len()]}"
+    } else {
+        p.clone()
+    }
+}
+
+pub fn resolve_db_path(p: Parsed, cfg: Config) -> str needs { std.sys.Env } {
+    let raw = match p.value("--db") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("TODO_DB") {
+            .Some(v) => if v.is_empty() { cfg.db_path } else { v }
+            .None => cfg.db_path
+        }
+    }
+    expand_home(raw)
+}
+
+pub fn resolve_api_url(p: Parsed, cfg: Config) -> Option<str> needs { std.sys.Env } {
+    match p.value("--api-url") {
+        .Some(v) => return Option.Some(v)
+        .None => {}
+    }
+    match std.sys.Env.var("TODO_API_URL") {
+        .Some(v) => if v.is_empty() { Option.None } else { Option.Some(v) }
+        .None => if cfg.api_url.is_empty() { Option.None } else { Option.Some(cfg.api_url.clone()) }
+    }
+}
+
+pub fn resolve_token_path(p: Parsed, cfg: Config) -> str needs { std.sys.Env } {
+    match p.value("--token-file") {
+        .Some(v) => return expand_home(v)
+        .None => {}
+    }
+    match std.sys.Env.var("TODO_TOKEN_FILE") {
+        .Some(v) => if v.is_empty() { expand_home(cfg.token_file) } else { expand_home(v) }
+        .None => expand_home(cfg.token_file)
+    }
+}
+
+pub fn read_token_file(path: str) -> Option<std.Redacted<str>> needs { std.sys.Fs } {
+    try {
+        let t = std.sys.Fs.read_text(path)?
+        let trimmed = t.trim()
+        if trimmed.is_empty() { Option.None } else { Option.Some(std.Redacted.new(trimmed.clone())) }
+    } catch {
+        _ => Option.None
+    }
+}
+
+pub fn resolve_token(p: Parsed, cfg: Config) -> Option<std.Redacted<str>> needs { std.sys.Env, std.sys.Fs } {
+    match p.value("--token-file") {
+        .Some(v) => return read_token_file(expand_home(v))
+        .None => {}
+    }
+    match std.sys.Env.var("TODO_TOKEN_FILE") {
+        .Some(v) => if !v.is_empty() { return read_token_file(expand_home(v)) }
+        .None => {}
+    }
+    match std.sys.Env.var("TODO_TOKEN") {
+        .Some(v) => if !v.is_empty() { return Option.Some(std.Redacted.new(v.trim().clone())) }
+        .None => {}
+    }
+    read_token_file(expand_home(cfg.token_file))
+}
+
+pub fn resolve_token_no_flag(p: Parsed, cfg: Config) -> Option<std.Redacted<str>> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("TODO_TOKEN_FILE") {
+        .Some(v) => if !v.is_empty() { return read_token_file(expand_home(v)) }
+        .None => {}
+    }
+    match std.sys.Env.var("TODO_TOKEN") {
+        .Some(v) => if !v.is_empty() { return Option.Some(std.Redacted.new(v.trim().clone())) }
+        .None => {}
+    }
+    read_token_file(expand_home(cfg.token_file))
+}
+
+pub fn resolve_transport(p: Parsed, cfg: Config) -> Result<str, todo.core.Validation> needs { std.sys.Env } {
+    if p.has("--local") { return Result.Ok("local".clone()) }
+    let raw = match p.value("--transport") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("TODO_TRANSPORT") {
+            .Some(v) => if v.is_empty() { cfg.transport.clone() } else { v }
+            .None => cfg.transport.clone()
+        }
+    }
+    let t = raw.trim().clone()
+    if t == "auto" || t == "http" || t == "local" {
+        Result.Ok(t)
+    } else {
+        Result.Err(todo.core.Validation { message: "invalid transport '${t}'", hint: "Use auto, http, or local" })
+    }
+}
+
+pub fn resolve_api_url_for_transport(p: Parsed, cfg: Config, transport: str) -> Result<Option<str>, todo.core.Validation> needs { std.sys.Env } {
+    if transport == "local" { return Result.Ok(Option.None) }
+    let url = resolve_api_url(p, cfg)
+    if transport == "http" {
+        match url {
+            .Some(u) => if u.is_empty() {
+                Result.Err(todo.core.Validation { message: "transport 'http' requires a non-empty api_url", hint: "Set --api-url, TODO_API_URL, or api_url in config.toml" })
+            } else {
+                Result.Ok(Option.Some(u))
+            }
+            .None => Result.Err(todo.core.Validation { message: "transport 'http' requires a non-empty api_url", hint: "Set --api-url, TODO_API_URL, or api_url in config.toml" }),
+        }
+    } else {
+        Result.Ok(url)
+    }
+}
+
+pub fn resolve_tz(p: Parsed, cfg: Config) -> str needs { std.sys.Env } {
+    match p.value("--tz") {
+        .Some(v) => v
+        .None => match std.sys.Env.var("TODO_TZ") {
+            .Some(v) => if v.is_empty() { cfg.timezone } else { v }
+            .None => cfg.timezone
+        }
+    }
+}
+
+pub fn tz_offset_minutes(tz: str) -> i64 {
+    if tz == "UTC" || tz == "Etc/UTC" { 0 }
+    else if tz == "Asia/Kolkata" || tz == "Asia/Calcutta" { 330 }
+    else if tz == "Asia/Dubai" { 240 }
+    else if tz == "Europe/Berlin" || tz == "Europe/Amsterdam" { 60 }
+    else if tz == "Europe/London" { 0 }
+    else if tz == "America/New_York" { -300 }
+    else { 330 }
+}
+
+pub fn is_local_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}

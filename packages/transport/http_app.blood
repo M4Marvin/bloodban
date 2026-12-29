@@ -1,0 +1,851 @@
+namespace todo.transport
+
+@derive(Eq, std.Json)
+pub struct TidyBody {
+    pub older_than_days: u64 = 14
+}
+
+@derive(Eq, std.Json)
+pub struct DepBody {
+    pub blocked_by_id: u64
+    pub remove: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct BoardSnapshotFull {
+    pub board: todo.core.Board
+    pub columns: Vec<todo.core.Column>
+    pub cards: Vec<todo.core.CardDetail>
+}
+
+@derive(Eq, std.Json)
+pub struct RollbackHttp {
+    pub actor: str
+    pub since: str
+    pub dry_run: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct AuthSessionBody {
+    pub token: str
+}
+
+@derive(Eq, std.Json)
+pub struct AuthSessionInfo {
+    pub actor_id: str
+    pub is_human: bool
+}
+
+@derive(Eq, std.Json)
+pub struct AuthLogoutOk {
+    pub ok: bool
+}
+
+pub struct HttpAppConfig {
+    pub web_dir: Option<str> = .None
+    pub secure_cookies: bool = false
+}
+
+priv struct RestAuth {
+    token: Option<str>
+    denied: Option<http.Response>
+}
+
+priv const SPA_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-xTExX3kN9QCuMAIE1+TaalYnS0r1emcSHgX8d2/1B1A='; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+priv const ASSET_CACHE: str = "public, max-age=31536000, immutable"
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn body_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) ?? ""
+}
+
+priv fn decode<T: std.Json>(body: str) -> Option<T> {
+    if body.trim().is_empty() { return .None }
+    try {
+        .Some(std.json.decode<T>(body)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn query_param(qs: str, key: str) -> Option<str> {
+    let start: u64 = if qs.starts_with("?") { 1 } else { 0 }
+    if start >= qs.len() { return .None }
+    let rest: str = qs[start..qs.len()].clone()
+    for pair in rest.split("&") {
+        let parts = pair.split("=")
+        if parts.len() > 0 && parts[0] == key {
+            if parts.len() > 1 {
+                return .Some(percent_decode(parts[1].clone()))
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn hexval(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { (b - 'a') + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A') + 10 }
+    else { 255 }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < s.len() {
+            let hi = hexval(s.byte(i + 1))
+            let lo = hexval(s.byte(i + 2))
+            if hi != 255 && lo != 255 {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn qflag(qs: str, key: str) -> bool {
+    match query_param(qs, key) {
+        .Some(v) => v == "1" || v == "true" || v == "yes"
+        .None => false
+    }
+}
+
+priv fn qnum(qs: str, key: str) -> Option<u64> {
+    match query_param(qs, key) {
+        .Some(v) => parse_u64_str(v)
+        .None => .None
+    }
+}
+
+priv fn qtext(qs: str, key: str) -> Option<str> {
+    query_param(qs, key)
+}
+
+priv fn mutating_method(m: http.Method) -> bool {
+    m is .Post | .Put | .Patch | .Delete
+}
+
+priv fn cookie_token(req: http.Request) -> Option<str> {
+    match http.cookie_str_opt(req.wire(), req.rx.view_of(), "todo_session") {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None
+    }
+}
+
+priv fn csrf_ok(req: http.Request) -> bool {
+    match req.header("sec-fetch-site") {
+        .Some(v) => {
+            let s = v.trim()
+            if std.text.eq_ignore_ascii_case(s, "same-origin") || std.text.eq_ignore_ascii_case(s, "none") {
+                return true
+            }
+        }
+        .None => {}
+    }
+    let host = match req.header("host") {
+        .Some(h) => h.trim().clone(),
+        .None => "",
+    }
+    if host.is_empty() { return false }
+    match req.header("origin") {
+        .Some(o) => {
+            let ot = o.trim()
+            std.text.eq_ignore_ascii_case(ot, "http://${host}") || std.text.eq_ignore_ascii_case(ot, "https://${host}")
+        }
+        .None => false
+    }
+}
+
+priv fn csrf_rejected() -> http.Response {
+    http.Response.json(403, todo.core.ErrorEnvelope {
+        code: .PolicyDenied
+        message: "CSRF_REJECTED: cookie-authenticated write requires Sec-Fetch-Site or matching Origin"
+        retryable: false
+        hint: "Send Sec-Fetch-Site: same-origin or an Origin matching the Host header"
+        details_json: "{}"
+    })
+}
+
+priv fn session_secure(req: http.Request, secure_cookies: bool) -> bool {
+    if secure_cookies { return true }
+    match req.header("x-forwarded-proto") {
+        .Some(v) => std.text.eq_ignore_ascii_case(v.trim(), "https"),
+        .None => false
+    }
+}
+
+priv fn rest_auth(req: http.Request) -> RestAuth {
+    match req.bearer() {
+        .Some(t) => RestAuth { token: .Some(t), denied: .None },
+        .None => match cookie_token(req) {
+            .Some(t) => {
+                if mutating_method(req.method()) && !csrf_ok(req) {
+                    RestAuth { token: .None, denied: .Some(csrf_rejected()) }
+                } else {
+                    RestAuth { token: .Some(t), denied: .None }
+                }
+            }
+            .None => RestAuth { token: .None, denied: .None }
+        }
+    }
+}
+
+priv fn session_me_response(token: str) -> http.Response needs { todo.store.TodoStore } {
+    let auth = try {
+        todo.store.TodoStore.authenticate(token, .None)?
+    } catch {
+        todo.core.AuthFailed { message, hint } => return http.Response.json(401, todo.core.ErrorEnvelope {
+            code: .AuthFailed
+            message: message.clone()
+            retryable: false
+            hint: hint.clone()
+            details_json: "{}"
+        }),
+        todo.core.StoreError { message } => return http.Response.json(500, todo.core.ErrorEnvelope {
+            code: .Internal
+            message: message.clone()
+            retryable: false
+            hint: ""
+            details_json: "{}"
+        }),
+    }
+    let stamp = auth.into_stamp()
+    http.Response.json(200, AuthSessionInfo { actor_id: stamp.actor_id.clone(), is_human: stamp.is_human })
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." || seg == "%2e%2e" || seg == "%2E%2E" || seg == ".%2e" || seg == "%2e." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn asset_content_type(path: str) -> Option<str> {
+    if path.ends_with(".wasm") {
+        .Some("application/wasm")
+    } else if path.ends_with(".js") {
+        .Some("text/javascript; charset=utf-8")
+    } else if path.ends_with(".css") {
+        .Some("text/css; charset=utf-8")
+    } else {
+        .None
+    }
+}
+
+priv fn with_spa_headers(move res: http.Response) -> http.Response {
+    res.with_header("Content-Security-Policy", SPA_CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+}
+
+priv fn serve_asset(req: http.Request, dir: str, path: str) -> http.Response needs { std.sys.Fs } {
+    let opts = http.FileOptions {
+        index: .None
+        cache_control: .Some(ASSET_CACHE)
+        redirect_trailing_slash: false
+        nosniff: true
+    }
+    let res = http.serve_file(std.path.OsPath.from_str(dir.clone()), path.clone(), req, opts)
+    let with_nosniff = res.with_header("X-Content-Type-Options", "nosniff")
+    match asset_content_type(path) {
+        .Some(ct) => with_nosniff.with_content_type(ct),
+        .None => with_nosniff
+    }
+}
+
+priv fn serve_spa(req: http.Request, dir: str, path: str) -> http.Response needs { std.sys.Fs } {
+    let opts = http.FileOptions {
+        index: .Some("index.html")
+        cache_control: .Some("no-cache")
+        redirect_trailing_slash: false
+        nosniff: true
+    }
+    let root = std.path.OsPath.from_str(dir.clone())
+    let direct_path: str = if path.is_empty() { "/" } else { path.clone() }
+    let direct = http.serve_file(root, direct_path, req, opts)
+    if direct.status != 404u16 {
+        return with_spa_headers(move direct)
+    }
+    let idx_opts = http.FileOptions {
+        index: .Some("index.html")
+        cache_control: .Some("no-cache")
+        redirect_trailing_slash: false
+        nosniff: true
+    }
+    let idx = http.serve_file(std.path.OsPath.from_str(dir.clone()), "/index.html", req, idx_opts)
+    with_spa_headers(move idx)
+}
+
+priv fn handle_unmatched(req: http.Request, config: HttpAppConfig) -> http.Response needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if path == "/api" || path.starts_with("/api/") {
+        return http.Response.json(404, todo.core.ErrorEnvelope {
+            code: .NotFound
+            message: "no such API route"
+            retryable: false
+            hint: ""
+            details_json: "{}"
+        })
+    }
+    if has_dotdot_segment(path) {
+        return http.Response.json(400, todo.core.ErrorEnvelope {
+            code: .Validation
+            message: "invalid path"
+            retryable: false
+            hint: ""
+            details_json: "{}"
+        })
+    }
+    if !(req.method() is .Get | .Head) {
+        return http.Response.status(404)
+    }
+    let dir = match config.web_dir {
+        .Some(d) => d.clone(),
+        .None => return http.Response.status(404),
+    }
+    if path.starts_with("/assets/") {
+        return serve_asset(req, dir, path)
+    }
+    serve_spa(req, dir, path)
+}
+
+priv fn validation_response(message: str) -> http.Response {
+    http.Response.json(422, todo.core.ErrorEnvelope {
+        code: .Validation
+        message: message.clone()
+        retryable: false
+        hint: ""
+        details_json: "{}"
+    })
+}
+
+pub fn response_from_rpc(resp: todo.core.RpcResp) -> http.Response {
+    response_from_rpc_status(resp, 200)
+}
+
+pub fn response_from_rpc_status(resp: todo.core.RpcResp, ok_status: u16) -> http.Response {
+    if resp.ok {
+        return http.Response.text(ok_status, resp.payload_json.clone()).with_content_type("application/json")
+    }
+    match resp.error {
+        .Some(env) => {
+            let status = http_status_for(env.code)
+            http.Response.json(status, env.clone())
+        }
+        .None => validation_response("unknown error")
+    }
+}
+
+priv fn call_op(req: http.Request, op: todo.core.RpcOp) -> http.Response needs { todo.store.TodoStore } {
+    let picked = rest_auth(req)
+    if picked.denied is .Some(res) {
+        return res
+    }
+    let env = todo.core.RpcEnvelope {
+        proto_ver: 1
+        req_id: 0
+        token: picked.token
+        run_id: req.header("x-agent-run-id")
+        is_tty: false
+        as_human: false
+        op: op.clone()
+    }
+    response_from_rpc(dispatch(env))
+}
+
+priv fn parse_id(req: http.Request, idx: u64) -> Option<u64> {
+    match req.param(idx) {
+        .Some(s) => parse_u64_str(s)
+        .None => .None
+    }
+}
+
+priv fn header_u64(req: http.Request, name: str) -> Option<u64> {
+    match req.header(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+                parse_u64_str(t[1..t.len() - 1])
+            } else {
+                parse_u64_str(t)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub layer HttpApp(config: HttpAppConfig): http.App needs { todo.store.TodoStore, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/rpc", 1)?
+        b.add(.Get, "/api/health", 2)?
+        b.add(.Get, "/api/inbox", 3)?
+        b.add(.Get, "/api/boards", 4)?
+        b.add(.Post, "/api/boards", 5)?
+        b.add(.Get, "/api/boards/{slug}/cards", 6)?
+        b.add(.Post, "/api/boards/{slug}/next", 7)?
+        b.add(.Put, "/api/boards/{slug}/cards/by-key/{key}", 8)?
+        b.add(.Post, "/api/boards/{slug}/tidy", 9)?
+        b.add(.Get, "/api/boards/{slug}/events", 10)?
+        b.add(.Get, "/api/cards/{id}", 11)?
+        b.add(.Patch, "/api/cards/{id}", 12)?
+        b.add(.Put, "/api/cards/{id}", 13)?
+        b.add(.Delete, "/api/cards/{id}", 14)?
+        b.add(.Post, "/api/cards/{id}/move", 15)?
+        b.add(.Post, "/api/cards/{id}/claim", 16)?
+        b.add(.Post, "/api/cards/{id}/renew", 17)?
+        b.add(.Post, "/api/cards/{id}/release", 18)?
+        b.add(.Post, "/api/cards/{id}/handoff", 19)?
+        b.add(.Post, "/api/cards/{id}/approve", 20)?
+        b.add(.Post, "/api/cards/{id}/comments", 21)?
+        b.add(.Post, "/api/cards/{id}/deps", 22)?
+        b.add(.Post, "/api/events/{id}/undo", 23)?
+        b.add(.Post, "/api/rollback", 24)?
+        b.add(.Post, "/api/auth/session", 25)?
+        b.add(.Post, "/api/auth/logout", 26)?
+        b.add(.Get, "/api/auth/me", 27)?
+        ()
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            if req.match_status == 405u16 {
+                return res
+            }
+            return handle_unmatched(req, config.clone())
+        }
+        match req.route_id() {
+            2 => {
+                let h = todo.store.TodoStore.health()
+                let st: u16 = if h.db_ok { 200 } else { 503 }
+                http.Response.json(st, h)
+            },
+            1 => {
+                let decoded: Option<todo.core.RpcEnvelope> = decode<todo.core.RpcEnvelope>(body_text(req))
+                match decoded {
+                    .Some(env) => {
+                        let bearer = req.bearer()
+                        if bearer is .None {
+                            return http.Response.text(401, std.json.encode(rpc_err(0, .AuthFailed, "missing Authorization bearer token", "Send Authorization: Bearer <token>"))).with_content_type("application/json")
+                        }
+                        env.token = bearer
+                        env.is_tty = false
+                        env.as_human = false
+                        http.Response.text(200, std.json.encode(dispatch(env))).with_content_type("application/json")
+                    }
+                    .None => validation_response("invalid RpcEnvelope JSON")
+                }
+            }
+            3 => {
+                let qs = std.text.from_utf8_slice(req.query()) ?? ""
+                call_op(req, .HumanInbox { since_iso: qtext(qs, "since") })
+            }
+            4 => call_op(req, .ListBoards),
+            5 => {
+                let spec: Option<todo.core.BoardSpec> = decode<todo.core.BoardSpec>(body_text(req))
+                match spec {
+                    .Some(s) => call_op(req, .EnsureBoard { spec: s })
+                    .None => validation_response("invalid BoardSpec JSON")
+                }
+            }
+            6 => {
+                let slug = req.param(0) ?? ""
+                let qs = std.text.from_utf8_slice(req.query()) ?? ""
+                let want_full = qflag(qs, "full") || qtext(qs, "view") is .Some("full")
+                let cq = todo.core.CardQuery {
+                    column: qtext(qs, "column")
+                    tag: qtext(qs, "tag")
+                    q: qtext(qs, "q")
+                    unclaimed_only: qflag(qs, "unclaimed")
+                    needs_human: qflag(qs, "needs_human")
+                    include_done: qflag(qs, "include_done")
+                    full: want_full
+                }
+                let picked = rest_auth(req)
+                if picked.denied is .Some(res) {
+                    return res
+                }
+                if !want_full {
+                    call_op(req, .BoardCards { slug: slug.clone(), q: cq })
+                } else {
+                    let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .BoardCards { slug: slug.clone(), q: cq } }
+                    let resp = dispatch(env)
+                    if !resp.ok { return response_from_rpc(resp) }
+                    let snap = match decode<todo.core.BoardSnapshot>(resp.payload_json.clone()) {
+                        .Some(s) => s
+                        .None => return validation_response("bad board snapshot")
+                    }
+                    let details: Vec<todo.core.CardDetail> = []
+                    for c in snap.cards {
+                        let genv = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .GetCard { id: c.id } }
+                        let gr = dispatch(genv)
+                        if !gr.ok { return response_from_rpc(gr) }
+                        match decode<todo.core.CardDetail>(gr.payload_json.clone()) {
+                            .Some(d) => details.push(d),
+                            .None => return validation_response("bad card detail")
+                        }
+                    }
+                    let full = BoardSnapshotFull { board: snap.board, columns: snap.columns, cards: details }
+                    http.Response.text(200, std.json.encode(full)).with_content_type("application/json")
+                }
+            }
+            7 => {
+                let slug = req.param(0) ?? ""
+                let body = body_text(req)
+                let parsed: Option<todo.core.ClaimNextReq> = if body.trim().is_empty() {
+                    Option.Some(todo.core.ClaimNextReq { ttl_secs: 600, run_id: .None, column: .None, auto_start: true })
+                } else {
+                    decode<todo.core.ClaimNextReq>(body)
+                }
+                let picked = rest_auth(req)
+                if picked.denied is .Some(res) {
+                    return res
+                }
+                match parsed {
+                    .Some(r) => {
+                        let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .ClaimNext { board: slug.clone(), req: r } }
+                        let resp = dispatch(env)
+                        if resp.ok && resp.payload_json == "null" {
+                            http.Response.no_content()
+                        } else {
+                            response_from_rpc(resp)
+                        }
+                    }
+                    .None => validation_response("invalid ClaimNextReq JSON")
+                }
+            }
+            8 => {
+                let slug = req.param(0) ?? ""
+                let key = req.param(1) ?? ""
+                let draft: Option<todo.core.CardDraft> = decode<todo.core.CardDraft>(body_text(req))
+                let picked = rest_auth(req)
+                if picked.denied is .Some(res) {
+                    return res
+                }
+                match draft {
+                    .Some(d) => {
+                        let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .UpsertByKey { slug: slug.clone(), key: key.clone(), draft: d, idem: req.header("idempotency-key") } }
+                        let resp = dispatch(env)
+                        if resp.ok {
+                            let created = match decode<todo.core.UpsertOutcome>(resp.payload_json.clone()) { .Some(o) => o.created, .None => false }
+                            response_from_rpc_status(resp, if created { 201 } else { 200 })
+                        } else {
+                            response_from_rpc(resp)
+                        }
+                    }
+                    .None => validation_response("invalid CardDraft JSON")
+                }
+            }
+            9 => {
+                let slug = req.param(0) ?? ""
+                let body = body_text(req)
+                let days = if body.trim().is_empty() {
+                    14
+                } else {
+                    match decode<TidyBody>(body) {
+                        .Some(t) => t.older_than_days
+                        .None => return validation_response("invalid tidy body")
+                    }
+                }
+                if days > 36500 { return validation_response("older_than_days too large") }
+                call_op(req, .TidyBoard { slug: slug.clone(), older_than_secs: days * 86400 })
+            }
+            10 => {
+                let slug = req.param(0) ?? ""
+                let qs = std.text.from_utf8_slice(req.query()) ?? ""
+                let since_id = qnum(qs, "since_id") ?? 0
+                let limit = qnum(qs, "limit") ?? 100
+                let wait_secs = qnum(qs, "wait") ?? 0
+                let picked = rest_auth(req)
+                if picked.denied is .Some(res) {
+                    return res
+                }
+                if wait_secs == 0 {
+                    call_op(req, .EventsSince { slug: slug.clone(), since_id, limit, wait_secs: 0 })
+                } else {
+                    let capped = if wait_secs > 60 { 60 } else { wait_secs }
+                    let deadline = std.sys.Clock.now() + capped * 1_000_000_000
+                    loop {
+                        let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .EventsSince { slug: slug.clone(), since_id, limit, wait_secs: 0 } }
+                        let resp = dispatch(env)
+                        if !resp.ok { return response_from_rpc(resp) }
+                        if resp.payload_json != "[]" { return response_from_rpc(resp) }
+                        if std.sys.Clock.now() >= deadline {
+                            return http.Response.text(200, "[]").with_content_type("application/json")
+                        }
+                        std.sys.Clock.sleep(std.time.nanos(250_000_000))
+                    }
+                }
+            }
+            11 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                call_op(req, .GetCard { id })
+            }
+            12 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let patch_opt: Option<todo.core.CardPatch> = decode<todo.core.CardPatch>(body_text(req))
+                match patch_opt {
+                    .None => validation_response("invalid CardPatch JSON")
+                    .Some(p) => {
+                        let if_match = header_u64(req, "if-match")
+                        if if_match is .Some(v) {
+                            if p.expect_version is .None {
+                                p.expect_version = .Some(v)
+                            } else if p.expect_version != .Some(v) {
+                                return validation_response("If-Match disagrees with expect_version")
+                            }
+                        }
+                        if p.idempotency_key is .None {
+                            p.idempotency_key = req.header("idempotency-key")
+                        }
+                        call_op(req, .PatchCard { id, patch: p })
+                    }
+                }
+            }
+            13 => http.Response.wrong_method_json("GET, PATCH, DELETE"),
+            14 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let qs = std.text.from_utf8_slice(req.query()) ?? ""
+                let purge = qflag(qs, "purge")
+                let reason = qtext(qs, "reason") ?? ""
+                call_op(req, .DeleteCard { id, purge, reason: reason.clone() })
+            }
+            15 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let dest_opt: Option<todo.core.MoveReq> = decode<todo.core.MoveReq>(body_text(req))
+                match dest_opt {
+                    .None => validation_response("invalid MoveReq JSON")
+                    .Some(dest) => {
+                        let if_match = header_u64(req, "if-match")
+                        if if_match is .Some(v) {
+                            if dest.expect_version is .None {
+                                dest.expect_version = .Some(v)
+                            } else if dest.expect_version != .Some(v) {
+                                return validation_response("If-Match disagrees with expect_version")
+                            }
+                        }
+                        if dest.idempotency_key is .None {
+                            dest.idempotency_key = req.header("idempotency-key")
+                        }
+                        call_op(req, .MoveCard { id, dest })
+                    }
+                }
+            }
+            16 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let body = body_text(req)
+                let r: Option<todo.core.ClaimReq> = if body.trim().is_empty() {
+                    Option.Some(todo.core.ClaimReq { ttl_secs: 600, run_id: .None })
+                } else {
+                    decode<todo.core.ClaimReq>(body)
+                }
+                match r {
+                    .Some(cr) => call_op(req, .ClaimCard { id, req: cr })
+                    .None => validation_response("invalid ClaimReq JSON")
+                }
+            }
+            17 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let body = body_text(req)
+                let ttl = if body.trim().is_empty() {
+                    600
+                } else {
+                    match decode<todo.core.ClaimReq>(body) {
+                        .Some(cr) => cr.ttl_secs
+                        .None => return validation_response("invalid renew body")
+                    }
+                }
+                call_op(req, .RenewClaim { id, ttl_secs: ttl })
+            }
+            18 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                call_op(req, .ReleaseClaim { id })
+            }
+            19 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let r: Option<todo.core.HandoffReq> = decode<todo.core.HandoffReq>(body_text(req))
+                match r {
+                    .Some(hr) => {
+                        if hr.idempotency_key is .None { hr.idempotency_key = req.header("idempotency-key") }
+                        call_op(req, .Handoff { id, req: hr })
+                    }
+                    .None => validation_response("invalid HandoffReq JSON")
+                }
+            }
+            20 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let r: Option<todo.core.ApproveReq> = decode<todo.core.ApproveReq>(body_text(req))
+                match r {
+                    .Some(ar) => call_op(req, .Approve { id, req: ar })
+                    .None => validation_response("invalid ApproveReq JSON")
+                }
+            }
+            21 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let r: Option<todo.core.CommentReq> = decode<todo.core.CommentReq>(body_text(req))
+                let picked = rest_auth(req)
+                if picked.denied is .Some(res) {
+                    return res
+                }
+                match r {
+                    .Some(cr) => {
+                        if cr.idempotency_key is .None { cr.idempotency_key = req.header("idempotency-key") }
+                        let env = todo.core.RpcEnvelope { proto_ver: 1, req_id: 0, token: picked.token.clone(), run_id: req.header("x-agent-run-id"), is_tty: false, as_human: false, op: .AddComment { id, req: cr } }
+                        response_from_rpc_status(dispatch(env), 201)
+                    }
+                    .None => validation_response("invalid CommentReq JSON")
+                }
+            }
+            22 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid card id")
+                let r: Option<DepBody> = decode<DepBody>(body_text(req))
+                match r {
+                    .Some(dp) => call_op(req, .SetDep { card_id: id, blocked_by: dp.blocked_by_id, remove: dp.remove })
+                    .None => validation_response("invalid dependency body")
+                }
+            }
+            23 => {
+                let id = parse_id(req, 0) ?? return validation_response("invalid event id")
+                call_op(req, .UndoEvent { event_id: id })
+            }
+            24 => {
+                let r: Option<RollbackHttp> = decode<RollbackHttp>(body_text(req))
+                match r {
+                    .Some(rb) => call_op(req, .RollbackActor { target_actor: rb.actor, since_iso: rb.since, dry_run: rb.dry_run })
+                    .None => validation_response("invalid rollback body")
+                }
+            }
+            25 => {
+                let parsed: Option<AuthSessionBody> = decode<AuthSessionBody>(body_text(req))
+                let tok: str = match parsed {
+                    .Some(b) => b.token.clone(),
+                    .None => "",
+                }
+                if tok.trim().is_empty() {
+                    return http.Response.json(401, todo.core.ErrorEnvelope {
+                        code: .AuthFailed
+                        message: "missing token"
+                        retryable: false
+                        hint: "Send {\"token\":\"...\"}"
+                        details_json: "{}"
+                    })
+                }
+                let auth = try {
+                    todo.store.TodoStore.authenticate(tok.clone(), .None)?
+                } catch {
+                    todo.core.AuthFailed { message, hint } => return http.Response.json(401, todo.core.ErrorEnvelope {
+                        code: .AuthFailed
+                        message: message.clone()
+                        retryable: false
+                        hint: hint.clone()
+                        details_json: "{}"
+                    }),
+                    todo.core.StoreError { message } => return http.Response.json(500, todo.core.ErrorEnvelope {
+                        code: .Internal
+                        message: message.clone()
+                        retryable: false
+                        hint: ""
+                        details_json: "{}"
+                    }),
+                }
+                let stamp = auth.into_stamp()
+                if !stamp.is_human {
+                    return http.Response.json(403, todo.core.ErrorEnvelope {
+                        code: .PolicyDenied
+                        message: "browser session requires a human token"
+                        retryable: false
+                        hint: "Use a human token to log in to the browser"
+                        details_json: "{}"
+                    })
+                }
+                let attrs = http.CookieOptions {
+                    http_only: true
+                    secure: session_secure(req, config.secure_cookies)
+                    same_site: http.SameSite.Lax
+                    path: "/"
+                    max_age: .Some(2592000u64)
+                }
+                let line = match http.Cookie.format("todo_session", tok.clone(), attrs) {
+                    .Some(l) => l,
+                    .None => return http.Response.json(500, todo.core.ErrorEnvelope {
+                        code: .Internal
+                        message: "token cannot be stored in a cookie"
+                        retryable: false
+                        hint: ""
+                        details_json: "{}"
+                    }),
+                }
+                http.Response.json(200, AuthSessionInfo { actor_id: stamp.actor_id.clone(), is_human: true })
+                    .with_header("Set-Cookie", line)
+            }
+            26 => {
+                let via_cookie = match req.bearer() {
+                    .Some(_) => false,
+                    .None => cookie_token(req) is .Some(_),
+                }
+                if via_cookie && !csrf_ok(req) {
+                    return csrf_rejected()
+                }
+                let attrs = http.CookieOptions {
+                    http_only: true
+                    secure: session_secure(req, config.secure_cookies)
+                    same_site: http.SameSite.Lax
+                    path: "/"
+                    max_age: .Some(0u64)
+                }
+                let res = http.Response.json(200, AuthLogoutOk { ok: true })
+                match http.Cookie.format("todo_session", "", attrs) {
+                    .Some(line) => res.with_header("Set-Cookie", line),
+                    .None => res
+                }
+            }
+            27 => {
+                let tok: Option<str> = match req.bearer() {
+                    .Some(t) => .Some(t),
+                    .None => cookie_token(req),
+                }
+                match tok {
+                    .Some(t) => session_me_response(t),
+                    .None => http.Response.json(401, todo.core.ErrorEnvelope {
+                        code: .AuthFailed
+                        message: "missing session token"
+                        retryable: false
+                        hint: "Send Authorization: Bearer <token> or todo_session cookie"
+                        details_json: "{}"
+                    }),
+                }
+            }
+            _ => validation_response("unknown route")
+        }
+    }
+}

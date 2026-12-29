@@ -1,0 +1,54 @@
+/// Builds the todo-web SPA into web/dist (index.html + content-hashed assets).
+namespace todo.web_build
+
+priv fn require_file(path: str, hint: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return true
+    }
+    std.sys.Stdio.eprintln("todo-web build failed: missing required file '$path'")
+    std.sys.Stdio.eprintln("  hint: $hint")
+    false
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out_dir = "web/dist"
+
+    let has_wasm = require_file("target/todo_web.wasm", "run ./scripts/build-web.sh from the repository root")?
+    let has_css = require_file("packages/web/styles.css", "run from the repository root")?
+    let has_js = require_file("packages/web_build/vendor/blood-dom.min.js", "vendored blood-dom.min.js is missing")?
+    if !has_wasm || !has_css || !has_js {
+        return false
+    }
+
+    let site = web_build.Site.new(out_dir)
+    site.runtime_file = "packages/web_build/vendor/blood-dom.min.js"
+    site.emit_sitemap = false
+    site.emit_robots = false
+    site.emit_cf_headers = false
+    site.emit_manifest = false
+
+    let css_url = site.add_asset("styles.css", "packages/web/styles.css")?
+    let wasm_url = site.add_asset("todo_web.wasm", "target/todo_web.wasm")?
+
+    let head = web.Head.new("todo")
+    head.theme_color = "#09090B"
+    head.color_scheme = "dark"
+    head.stylesheet(css_url.clone())
+    site.add_page("/", web.Document.spa_shell(move head, "todo", wasm_url, ""))
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("todo-web build failed: $e")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}
